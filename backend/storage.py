@@ -30,6 +30,7 @@ from backend.image_ops import (
 
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
 def utc_now() -> str:
@@ -38,6 +39,34 @@ def utc_now() -> str:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def normalize_hex_palette(palette: Optional[List[str]]) -> List[str]:
+    """Validate and canonicalize Character Bible locked_palette hex colors.
+
+    Accepts ``#RRGGBB`` or legacy ``RRGGBB`` entries, ignoring surrounding
+    whitespace, and returns uppercase ``#RRGGBB`` values. Empty palettes are
+    valid; malformed entries raise ValueError so callers never persist them.
+    """
+    if palette is None:
+        return []
+    if isinstance(palette, str):
+        raise ValueError("locked_palette must be a list of hex color strings")
+    normalized: List[str] = []
+    for raw in palette:
+        if not isinstance(raw, str):
+            raise ValueError("locked_palette entries must be hex color strings")
+        value = raw.strip()
+        if not value:
+            raise ValueError("locked_palette entries must not be empty")
+        if not value.startswith("#"):
+            value = f"#{value}"
+        if not HEX_COLOR_RE.fullmatch(value):
+            raise ValueError(
+                f"Invalid locked_palette hex color {raw!r}; expected #RRGGBB"
+            )
+        normalized.append(value.upper())
+    return normalized
 
 
 def verify_outside_mask_preserved(
@@ -637,6 +666,7 @@ class AssetLoomStore:
         if not SAFE_ID_RE.match(character_id):
             raise ValueError(f"Invalid character_id: {character_id!r}")
         self.get_project(project_id)
+        normalized_palette = normalize_hex_palette(locked_palette)
         if master_asset_id:
             master = self.get_asset(master_asset_id)
             if master["project_id"] != project_id or master["status"] != "approved":
@@ -669,7 +699,7 @@ class AssetLoomStore:
                     project_id,
                     name,
                     canonical_prompt,
-                    json.dumps(locked_palette or [], ensure_ascii=False),
+                    json.dumps(normalized_palette, ensure_ascii=False),
                     master_asset_id,
                     json.dumps(turnaround_asset_ids or [], ensure_ascii=False),
                     notes,
