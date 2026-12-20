@@ -31,6 +31,7 @@ export default function App() {
   const [characters, setCharacters] = useState<CharacterBible[]>([]);
   const [plan, setPlan] = useState<ProductionPlan | null>(null);
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
+  const [assetFilter, setAssetFilter] = useState<"all" | "draft" | "approved">("all");
   const [poseAction, setPoseAction] = useState("attack");
 
   const [newProjId, setNewProjId] = useState("svhk_pilot");
@@ -494,12 +495,40 @@ export default function App() {
             </section>
 
             <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-              <h2 className="text-sm font-semibold text-slate-100">
-                Asset Versions ({assets.length})
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Asset Versions &amp; Hàng đợi duyệt ({assets.length})
+                </h2>
+                <div className="flex gap-1 text-[11px]">
+                  {(
+                    [
+                      ["all", `Tất cả (${assets.length})`],
+                      ["draft", `Chờ duyệt (${assets.filter((a) => a.status === "draft").length})`],
+                      ["approved", `Đã duyệt (${assets.filter((a) => a.status === "approved").length})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setAssetFilter(key)}
+                      className={`rounded px-2 py-0.5 font-medium ${
+                        assetFilter === key
+                          ? "bg-sky-600 text-white"
+                          : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="mt-2 max-h-56 space-y-2 overflow-y-auto text-xs">
-                {assets.length === 0 && <p className="text-slate-500">Chưa có asset nào.</p>}
-                {assets.map((a) => (
+                {assets.filter((a) => assetFilter === "all" || a.status === assetFilter).length === 0 && (
+                  <p className="text-slate-500">Không có asset nào trong mục này.</p>
+                )}
+                {assets
+                  .filter((a) => assetFilter === "all" || a.status === assetFilter)
+                  .map((a) => (
                   <div
                     key={a.asset_id}
                     onClick={() => setSelectedAssetId(a.asset_id)}
@@ -604,6 +633,10 @@ export default function App() {
           plan={plan}
           maskSel={maskSel}
           featherPx={featherPx}
+          onApplyCharacterPrompt={(canonicalPrompt) => {
+            setPrompt(canonicalPrompt);
+            setNotice({ kind: "info", text: "Đã nạp canonical prompt từ Character Bible vào ô sinh ảnh." });
+          }}
           onRefresh={() => refreshProjectData(activeProjectId).catch(() => {})}
           onNotify={(kind, text) => setNotice({ kind, text })}
         />

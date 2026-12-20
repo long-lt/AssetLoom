@@ -18,6 +18,7 @@ interface Props {
   plan: ProductionPlan | null;
   maskSel: MaskSelection;
   featherPx: number;
+  onApplyCharacterPrompt: (canonicalPrompt: string) => void;
   onRefresh: () => void;
   onNotify: (kind: "info" | "error", text: string) => void;
 }
@@ -31,6 +32,7 @@ export function PhaseToolsPanel({
   plan,
   maskSel,
   featherPx,
+  onApplyCharacterPrompt,
   onRefresh,
   onNotify,
 }: Props) {
@@ -40,6 +42,9 @@ export function PhaseToolsPanel({
   const [charId, setCharId] = useState("VN-029");
   const [charName, setCharName] = useState("Lý Thường Kiệt");
   const [charPrompt, setCharPrompt] = useState("Vietnamese Song-era general, teal armor, antique bronze sword");
+  const [turnaroundIds, setTurnaroundIds] = useState<string[]>([]);
+  const [atlasClipName, setAtlasClipName] = useState("idle");
+  const [atlasClips, setAtlasClips] = useState<Record<string, string[]>>({});
 
   const [vfxSkill, setVfxSkill] = useState("Nam Quốc Sơn Hà");
   const [vfxMotif, setVfxMotif] = useState("wave");
@@ -57,6 +62,8 @@ export function PhaseToolsPanel({
     setQaReport(null);
     setPhaseOutput("");
     setPhaseLinks([]);
+    setTurnaroundIds([]);
+    setAtlasClips({});
   }, [projectId]);
 
   const approvedAssets = assets.filter((a) => a.status === "approved");
@@ -99,6 +106,7 @@ export function PhaseToolsPanel({
         canonical_prompt: charPrompt.trim(),
         locked_palette: palette,
         master_asset_id: master || null,
+        turnaround_asset_ids: turnaroundIds,
       });
       onRefresh();
       onNotify("info", `Đã lưu Character Bible cho ${charId}.`);
@@ -110,10 +118,12 @@ export function PhaseToolsPanel({
   async function handlePackAtlas() {
     if (!projectId || !selectedAsset) return;
     try {
+      const hasCustomClips = Object.values(atlasClips).some((ids) => ids.length > 0);
       const res = await api.packAtlas(projectId, {
         asset_id: selectedAsset.asset_id,
         character_name: charName || selectedAsset.asset_id,
         cell_size: 320,
+        clip_asset_ids: hasCustomClips ? atlasClips : undefined,
       });
       setPhaseOutput(JSON.stringify(res.manifest, null, 2));
       setPhaseLinks([
@@ -231,6 +241,32 @@ export function PhaseToolsPanel({
               placeholder="Bảng màu khóa hex (ngăn cách dấu phẩy)"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono"
             />
+            {approvedAssets.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                <span>Turnaround:</span>
+                {approvedAssets.map((a) => {
+                  const checked = turnaroundIds.includes(a.asset_id);
+                  return (
+                    <button
+                      key={a.asset_id}
+                      type="button"
+                      onClick={() =>
+                        setTurnaroundIds((prev) =>
+                          checked ? prev.filter((id) => id !== a.asset_id) : [...prev, a.asset_id]
+                        )
+                      }
+                      className={`rounded border px-1.5 py-0.5 font-mono ${
+                        checked
+                          ? "border-emerald-500 bg-emerald-950/60 text-emerald-300"
+                          : "border-slate-700 bg-slate-950 text-slate-400"
+                      }`}
+                    >
+                      {a.asset_id.slice(-6)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <button
               type="submit"
               disabled={!projectId}
@@ -242,10 +278,31 @@ export function PhaseToolsPanel({
           <div className="mt-3 space-y-1.5">
             {characters.map((c) => (
               <div key={c.character_id} className="rounded border border-slate-800 bg-slate-950/60 p-2">
-                <div className="font-semibold text-slate-200">
-                  {c.character_id} · {c.name}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-200">
+                    {c.character_id} · {c.name}
+                    {c.turnaround_asset_ids.length > 0 && (
+                      <span className="ml-1.5 font-mono text-[10px] text-emerald-400">
+                        ({c.turnaround_asset_ids.length} turnaround)
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCharId(c.character_id);
+                      setCharName(c.name);
+                      setCharPrompt(c.canonical_prompt);
+                      setPaletteText(c.locked_palette.join(","));
+                      setTurnaroundIds(c.turnaround_asset_ids);
+                      onApplyCharacterPrompt(c.canonical_prompt);
+                    }}
+                    className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700"
+                  >
+                    Nạp Prompt &amp; QA
+                  </button>
                 </div>
-                <div className="text-slate-400">{c.canonical_prompt}</div>
+                <div className="mt-0.5 text-slate-400">{c.canonical_prompt}</div>
               </div>
             ))}
           </div>
@@ -375,6 +432,40 @@ export function PhaseToolsPanel({
           Phase 4–6 · Animation Atlas · VFX Overlay · UI 9-Slice &amp; Tải gói Export
         </h2>
         <div className="mt-3 flex flex-wrap items-center gap-2">
+          <select
+            value={atlasClipName}
+            onChange={(e) => setAtlasClipName(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+          >
+            {["idle", "attack", "skill", "hit", "victory", "death"].map((c) => (
+              <option key={c} value={c}>
+                clip: {c} ({(atlasClips[c] || []).length}f)
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={!selectedAsset || selectedAsset.status !== "approved"}
+            onClick={() => {
+              if (!selectedAsset) return;
+              setAtlasClips((prev) => ({
+                ...prev,
+                [atlasClipName]: [...(prev[atlasClipName] || []), selectedAsset.asset_id],
+              }));
+            }}
+            className="rounded-lg border border-indigo-500/40 bg-indigo-950/50 px-2.5 py-1.5 text-indigo-200 hover:bg-indigo-900/50 disabled:opacity-40"
+          >
+            + Thêm frame vào clip
+          </button>
+          {Object.keys(atlasClips).length > 0 && (
+            <button
+              type="button"
+              onClick={() => setAtlasClips({})}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-slate-300 hover:bg-slate-700"
+            >
+              Xóa clip
+            </button>
+          )}
           <button
             type="button"
             disabled={!selectedAsset || selectedAsset.status !== "approved"}
