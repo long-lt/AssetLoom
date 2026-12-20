@@ -1,33 +1,95 @@
-# AssetLoom — Phase 0 Offline Mock CLI & Web Pilot
+# AssetLoom — 2D Game Asset Production Studio
 
-Đây là **bản pilot Phase 0 offline (MOCK)** phục vụ kiểm thử hợp đồng luồng theo `docs/SPEC_V3.md` (không gọi AI/GPU/mạng, không dùng để benchmark chất lượng ảnh hay hiệu năng GPU; giữ nguyên stack dài hạn trong `docs/SPEC_V3.md`).
+**AssetLoom** là bộ công cụ sản xuất asset 2D cho game theo đặc tả [`docs/SPEC_V3.md`](docs/SPEC_V3.md), được thiết kế để giải quyết bài toán **giữ nhất quán nhân vật** từ concept đến sprite/atlas sẵn sàng cho **Godot 4**, **Unity** và **cocos2d-x** mà không khóa cứng thể loại hay số lượng nhân vật.
 
-## Phạm vi kiểm chứng
-- Cấu hình đa `ProductionProfile` độc lập (`proj_cel` 256px Godot 4 và `proj_chibi` 128px Unity; không khóa phong cách hay roster 166; đổi profile không lẫn phiên).
-- Luồng trọn vẹn: `prompt` → `draft` → duyệt `Character Master` (`approved`, khóa `master_rev` & `master_sha256` bất biến) → sửa vùng trong mask (kéo hình chữ nhật trực quan quy đổi theo rect ảnh thực, giữ chính xác 100% pixel RGBA ngoài mask) → xem trước/sau → tạo pose gắn đúng master đã duyệt → duyệt pose riêng → tải **PNG RGBA** + **manifest JSON** (`width`, `height`, `pivot`, `file_sha256`).
-- Bảo mật loopback: chỉ listen `127.0.0.1` / `localhost`, không bật CORS, kiểm `Origin` cho mọi request ghi (`POST`), chỉ dùng ID do server cấp (không nhận đường dẫn tệp từ request), không ghi đè asset đã duyệt hay gói xuất cũ.
+## Điểm nổi bật theo từng Phase
 
-## Chạy Web Pilot (loopback local)
+- **Hardware-Aware Model Advisor (`prototype/hardware_advisor.py`)**:
+  - Tự động đọc cấu hình phần cứng thật của máy (OS, CPU, RAM, ổ trống, GPU NVIDIA CUDA / AMD ROCm / Apple Silicon MPS / CPU).
+  - Gợi ý model sinh ảnh phù hợp theo cấu hình máy + phong cách game (`cel_shading`, `painterly`, `chibi`, `pixel_art`), kèm độ phân giải an toàn, `precision`, `steps`, cờ tiết kiệm VRAM (`enable_model_cpu_offload`, `enable_vae_tiling`, `enable_attention_slicing`) và ghi chú **license thương mại**.
+- **Phase 0 — Offline Mock CLI & Web Pilot (`prototype/`)**:
+  - Kiểm chứng hợp đồng luồng `prompt → draft → approve Character Master (khóa master_rev & SHA-256) → sửa vùng mask → tạo pose bám master → export PNG RGBA + manifest JSON`.
+  - Hỗ trợ trình xem nháp AI thật tách biệt (`--real-draft-dir`) và cổng cố định `127.0.0.1:18761`.
+- **Phase 1–2 — FastAPI Backend, GPU Worker HTTP & Mask/Infill (`backend/`, `workers/gpu_worker.py`)**:
+  - **SQLite (WAL mode)** + **Content-Addressed SHA-256 Blob Store** bất biến, tách bạch tuyệt đối `draft` và `approved`, không ghi đè gói xuất cũ.
+  - **GPU Worker HTTP độc lập** (`workers/gpu_worker.py`) tích hợp `hardware_advisor`, cung cấp `/health`, `/recommend`, `/generate/concept`, `/generate/inpaint`, `/generate/pose`. Khi thiếu `torch`/`diffusers`, trả **HTTP 503** báo lỗi thật (không giả lập ảnh).
+  - **Xử lý ảnh & Mask (`backend/image_ops.py`)**: hỗ trợ cả mask chữ nhật và mask cọ tự do (`mask_b64`), infill vùng che trước khi inpaint, bảo toàn **100% từng pixel RGBA ngoài `mask + feather_px`**, và nhúng provenance JSON vào PNG `tEXt` chunk.
+  - **Hàng đợi Job nền + SSE (`/api/events`)** cập nhật trạng thái thời gian thực; tải trực tiếp gói xuất qua `/api/exports/{id}/png` và `/api/exports/{id}/manifest`.
+- **Phase 3 — Character Bible, CPU Auto-QA & Production Planner (`backend/qa_metrics.py`)**:
+  - **Character Bible**: lưu `canonical_prompt`, bảng màu khóa hex, turnaround và liên kết `master_asset_id` đã duyệt.
+  - **CPU Auto-QA** (chạy thuần CPU, không tranh VRAM): đo tỉ lệ alpha, kiểm tra chạm biên, phát hiện viền xanh (`green_spill`), độ lệch chân so với pivot, `silhouette_iou` và khoảng cách bảng màu khóa.
+  - **Máy tính kế hoạch động**: ước tính giờ GPU, giờ duyệt tay, dung lượng PNG và cảnh báo vượt trần ngân sách theo từng `ProductionProfile`.
+- **Phase 4–6 — Animation Atlas, VFX Overlay & UI 9-Slice (`backend/phase4_6.py`)**:
+  - **Animation Atlas Packer**: đóng gói từ asset `approved` thành spritesheet PNG RGBA (nhúng provenance) + Frame Map JSON tương thích Godot 4 / Unity.
+  - **VFX Overlay Generator**: tạo lớp hiệu ứng kỹ năng tách rời sprite (`wave`, `drum`, `ink`, `slash`, `burst`) + `timing.json`.
+  - **UI 9-Slice Slicer**: kiểm tra lề, tạo ảnh preview kéo giãn và xuất cấu hình `StyleBoxTexture` (Godot 4) + `unity_sprite_border` (Unity).
+- **Frontend Studio (`frontend/`)**:
+  - **React 19 + TypeScript + Vite + Tailwind CSS + Konva**, hỗ trợ vẽ mask cọ tự do / hình chữ nhật trên Canvas, chọn model theo cấu hình PC, theo dõi Job Queue qua SSE, quản lý Character Bible, chạy CPU Auto-QA và xuất Atlas / VFX / UI 9-Slice.
+
+---
+
+## Cấu trúc thư mục
+
+```text
+AssetLoom/
+├── backend/                  # FastAPI Phase 1-6 (SQLite WAL, SHA-256 blobs, image_ops, QA, Atlas/VFX/9-Slice)
+├── frontend/                 # React + TypeScript + Vite + Tailwind + Konva Studio UI
+├── prototype/                # Phase 0 offline mock CLI/Web Pilot & Hardware Advisor
+├── workers/                  # GPU Worker HTTP (gpu_worker.py), SDXL pilot & SVHK bulk/Godot QA workers
+├── tests/                    # Bộ kiểm thử unittest & integration tests (26 tests)
+└── docs/                     # SPEC_V3.md, THIRD_PARTY.md và các báo cáo QA thực tế
+```
+
+---
+
+## Hướng dẫn chạy nhanh
+
+### 1. Chạy Studio đầy đủ (Phase 1–6)
+
+```bash
+# Terminal 1: Khởi động GPU Worker (tự nhận cấu hình PC/Mac qua hardware_advisor)
+python3 workers/gpu_worker.py --host 127.0.0.1 --port 18770
+
+# Terminal 2: Khởi động Backend FastAPI (SQLite WAL + SHA-256 + SSE)
+/Users/long/Desktop/CharacterStudio/.venv/bin/python -m backend.app \
+  --host 127.0.0.1 --port 18780 --gpu-worker-url http://127.0.0.1:18770
+
+# Terminal 3: Khởi động Frontend Studio (http://127.0.0.1:5173)
+cd frontend && npm install && npm run dev
+```
+
+> Vite dev server tự proxy `/api` về Backend FastAPI tại `http://127.0.0.1:18780`.
+
+### 2. Quét cấu hình PC & gợi ý model qua CLI
+
+```bash
+python3 -m prototype.hardware_advisor --style painterly
+# Các phong cách hỗ trợ: cel_shading | painterly | chibi | pixel_art
+```
+
+### 3. Chạy Phase 0 Web Pilot (offline mock)
+
 ```bash
 /Users/long/Desktop/CharacterStudio/.venv/bin/python -m prototype.webapp --host 127.0.0.1 --port 18761
 ```
-Sau đó mở `http://127.0.0.1:18761` trên trình duyệt.
 
-## Chạy kiểm thử và CLI Demo (offline)
+Mở `http://127.0.0.1:18761/`. Cổng mặc định là cố định; nếu cổng bận ứng dụng sẽ báo lỗi rõ ràng và không tự nhảy sang cổng khác.
+
+### 4. Chạy kiểm thử & build
+
 ```bash
-# Chạy toàn bộ unittest (CLI core + HTTP Web Pilot)
+# Toàn bộ 26 Python unit & integration tests
 /Users/long/Desktop/CharacterStudio/.venv/bin/python -m unittest discover -s tests -v
 
-# Chạy demo CLI một lệnh vào thư mục output mới
-/Users/long/Desktop/CharacterStudio/.venv/bin/python -m prototype.demo /tmp/assetloom_phase0_demo
-
-# Quét cấu hình PC thật và tự động gợi ý model sinh ảnh theo phong cách game
-python3 -m prototype.hardware_advisor --style painterly
+# Build kiểm tra TypeScript & Vite Frontend
+cd frontend && npm run build
 ```
 
-## Pilot một concept AI thật trên PC
+---
 
-`workers/sdxl_pilot.py` dùng Python 3.12, Torch CUDA và Diffusers với SDXL Base FP16. Chỉ tạo một concept RGB trên RTX 3060; không chạy hàng loạt, không tự duyệt, không tách nền. Cài trong venv riêng của dự án:
+## Cài đặt môi trường GPU trên PC Windows (NVIDIA CUDA)
+
+Để chạy suy luận AI thật trên PC có GPU NVIDIA (ví dụ RTX 3060 12 GB):
 
 ```powershell
 py -3.12 -m venv .gpu-pilot
@@ -37,28 +99,13 @@ $p = ".\.gpu-pilot\Scripts\python.exe"
 $env:HF_HOME = "$PWD\.hf-pilot"
 $env:HF_HUB_DISABLE_TELEMETRY = "1"
 $env:HF_HUB_DISABLE_IMPLICIT_TOKEN = "1"
-$env:ASSETLOOM_REAL_OUT = "$PWD\real-pilot-20261219"
-& $p .\workers\sdxl_pilot.py
+
+# Chạy GPU Worker HTTP tự chọn model & memory flags theo cấu hình GPU thật
+& $p .\workers\gpu_worker.py --host 127.0.0.1 --port 18770
 ```
 
-Dùng thư mục kết quả mới cho từng lần chạy; lần đầu tải trọng số từ nguồn công khai [SDXL Base 1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0). Không gửi prompt đến dịch vụ sinh ảnh. Đóng phiên cũ trước khi mở xem nháp; dùng cùng địa chỉ cố định bằng `python3 -m prototype.webapp --host 127.0.0.1 --port 18761 --real-draft-dir <thư_mục_kết_quả>`. Tham số này chỉ nạp tệp đã kiểm mã băm và giữ nháp AI tách khỏi luồng giả lập.
+## Tài liệu tham chiếu
 
-### Cổng cố định
-
-Ứng dụng mặc định dùng `http://127.0.0.1:18761/`. Nếu cổng bận, ứng dụng báo lỗi và không tự nhảy sang cổng khác. Cổng `0` chỉ dùng trong test nội bộ, không dùng cho lệnh chạy.
-
-
-## Khung Phase 1 MVP (FastAPI + SQLite WAL + GPU Worker HTTP)
-- **GPU Worker tự nhận cấu hình PC** (`workers/gpu_worker.py`, dùng `prototype.hardware_advisor`, không gắn cứng RTX 3060):
-  ```bash
-  python3 workers/gpu_worker.py --host 127.0.0.1 --port 18770
-  ```
-- **Backend FastAPI Phase 1** (`backend/app.py`, SQLite WAL + SHA-256 Blob Store + Job Queue + SSE `/api/events`):
-  ```bash
-  /Users/long/Desktop/CharacterStudio/.venv/bin/python -m backend.app --host 127.0.0.1 --port 18780 --gpu-worker-url http://127.0.0.1:18770
-  ```
-- **Frontend Phase 1 (React + TypeScript + Vite + Tailwind + Konva)**:
-  ```bash
-  cd frontend && npm install && npm run dev
-  ```
-  Mở `http://127.0.0.1:5173` (Vite tự proxy `/api` về Backend FastAPI tại `127.0.0.1:18780`).
+- Đặc tả kỹ thuật: [`docs/SPEC_V3.md`](docs/SPEC_V3.md)
+- Chính sách mã nguồn bên thứ ba & license: [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)
+- Cổng sản xuất & báo cáo QA dự án SVHK: [`docs/SVHK_EXPORT_GATE.md`](docs/SVHK_EXPORT_GATE.md), [`docs/SVHK_PILOT_BATCH_3.md`](docs/SVHK_PILOT_BATCH_3.md), [`docs/VN029_SCALE_QA.md`](docs/VN029_SCALE_QA.md)
