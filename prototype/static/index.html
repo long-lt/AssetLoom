@@ -229,6 +229,24 @@
       </div>
     </div>
 
+    <section id="hardwareAdvisor" class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <h2 style="margin:0;">Gợi ý Model AI theo cấu hình PC hiện tại</h2>
+        <div class="row" style="align-items:center;">
+          <select id="hwStyleSelect" style="max-width:260px;">
+            <option value="cel_shading">Cartoon Cel-Shading (viền dày)</option>
+            <option value="painterly">Vẽ tay Painterly (như SVHK)</option>
+            <option value="chibi">Chibi (2–3 đầu)</option>
+            <option value="pixel_art">Pixel Art / Retro Sprite</option>
+          </select>
+          <button id="btnRefreshHw" type="button">Quét lại cấu hình</button>
+        </div>
+      </div>
+      <div id="hwSummary" class="meta" style="margin-top:8px;">Đang đọc cấu hình phần cứng thật của máy...</div>
+      <div id="hwWarnings" class="meta" style="color:#b45309;margin-top:6px;"></div>
+      <div id="hwRecs" style="margin-top:10px;display:grid;gap:8px;"></div>
+    </section>
+
     <div class="steps">
       <div id="st1" class="step active"><strong>1. Tạo nháp</strong><small id="st1Text">Chưa tạo</small></div>
       <div id="st2" class="step"><strong>2. Khóa mẫu chuẩn</strong><small id="st2Text">Chưa khóa</small></div>
@@ -675,11 +693,55 @@
       } catch (err) { showAlert(err.message, "error"); }
     });
 
+    function escHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    async function loadHardwareAdvisor(style, refresh = false) {
+      try {
+        const q = new URLSearchParams();
+        if (style) q.set("style", style);
+        if (refresh) q.set("refresh", "1");
+        const data = await apiGet(`/api/hardware-recommendation?${q.toString()}`);
+        const hw = data.hardware;
+        const memLabel = hw.is_unified_memory ? "Unified Memory" : "VRAM";
+        const vramTxt = hw.vram_gb !== null ? `${hw.vram_gb} GB ${memLabel}` : "N/A";
+        const ramTxt = hw.ram_gb !== null ? `${hw.ram_gb} GB RAM` : "RAM không rõ";
+        $("hwStyleSelect").value = data.style.id;
+        $("hwSummary").textContent =
+          `${hw.os_name} (${hw.arch}) · ${hw.cpu_name} (${hw.cpu_cores} luồng) · ${ramTxt} · ` +
+          `GPU: ${hw.gpu_name || "Không có GPU rời"} [${hw.backend.toUpperCase()}, ${vramTxt}] · ` +
+          `Ổ trống: ${hw.free_disk_gb} GB — ${data.tier.summary}`;
+        $("hwWarnings").textContent = (data.warnings || []).length
+          ? "Lưu ý: " + data.warnings.join(" | ")
+          : "";
+        $("hwRecs").innerHTML = (data.recommendations || []).map((r) => `
+          <div style="border:1px solid var(--border);border-radius:8px;padding:10px;">
+            <div><strong>[${escHtml(r.tier_fit.toUpperCase())}] ${escHtml(r.display_name)}</strong> <span class="meta">(${escHtml(r.model_id)})</span></div>
+            <div class="meta">Độ phân giải: ${r.resolution[0]}×${r.resolution[1]} · Precision: ${escHtml(r.precision)} · Steps: ${r.steps} · Cờ tối ưu: ${escHtml((r.memory_flags || []).join(", ") || "Không cần")}</div>
+            <div class="meta">License: ${escHtml(r.commercial_license)}</div>
+            <div style="font-size:13px;margin-top:4px;">${escHtml(r.reason)}</div>
+            <div class="meta">${escHtml(r.style_note)}</div>
+          </div>
+        `).join("");
+      } catch (err) {
+        $("hwSummary").textContent = "Không đọc được gợi ý phần cứng: " + err.message;
+      }
+    }
+
+    $("hwStyleSelect").addEventListener("change", () => {
+      loadHardwareAdvisor($("hwStyleSelect").value, false);
+    });
+    $("btnRefreshHw").addEventListener("click", () => {
+      loadHardwareAdvisor($("hwStyleSelect").value, true);
+    });
+
     apiGet("/api/real-draft").then((draft) => {
       $("gpuConceptImage").src = "/api/real-draft.png";
       $("gpuConceptMeta").textContent = `${draft.model} · ${draft.device} · ${draft.width}×${draft.height} · seed ${draft.seed}`;
       $("realConcept").hidden = false;
     }).catch(() => {}); // no GPU draft in the default offline pilot
+    loadHardwareAdvisor("cel_shading", false);
     loadState(null).catch((err) => showAlert(err.message, "error"));
   </script>
 </body>

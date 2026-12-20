@@ -24,6 +24,13 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from prototype.core import AssetPipeline, ProductionProfile
+from prototype.hardware_advisor import (
+    HardwareProfile,
+    SUPPORTED_STYLES,
+    probe_hardware,
+    recommend_models,
+    style_from_profile_id,
+)
 from prototype.real_draft import RealDraft, load_courier_draft
 
 DEFAULT_PORT = 18761
@@ -113,7 +120,15 @@ class AssetLoomHTTPServer(ThreadingHTTPServer):
             raise ValueError(f"Refusing to bind non-loopback host: {host!r}")
         self.real_draft = real_draft
         self.pilot_state = PilotWebState(data_dir=data_dir)
+        self._hw_lock = threading.Lock()
+        self._hardware_profile: Optional[HardwareProfile] = None
         super().__init__(server_address, PilotRequestHandler)
+
+    def get_hardware_profile(self, refresh: bool = False) -> HardwareProfile:
+        with self._hw_lock:
+            if refresh or self._hardware_profile is None:
+                self._hardware_profile = probe_hardware(work_dir=self.pilot_state.data_dir)
+            return self._hardware_profile
 
     def allowed_origins(self) -> set[str]:
         port = self.server_address[1]
@@ -197,6 +212,27 @@ class PilotRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, draft.png, "image/png")
             else:
                 self._send_json(HTTPStatus.OK, draft.metadata)
+            return
+
+        if path == "/api/hardware-recommendation":
+            port = self.server.server_address[1]
+            if self.headers.get("Host") not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Expected a loopback Host"})
+                return
+            qs = parse_qs(parsed.query)
+            req_style = qs.get("style", [None])[0]
+            if req_style is None:
+                req_pid = qs.get("project_id", [""])[0]
+                req_style = style_from_profile_id(req_pid) if req_pid else "cel_shading"
+            if req_style not in SUPPORTED_STYLES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Unsupported style: {req_style}"},
+                )
+                return
+            refresh = qs.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+            hw = self.server.get_hardware_profile(refresh=refresh)
+            self._send_json(HTTPStatus.OK, recommend_models(hw, style=req_style))
             return
 
         if path == "/api/state":

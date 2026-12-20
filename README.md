@@ -20,6 +20,9 @@ Sau đó mở `http://127.0.0.1:18761` trên trình duyệt.
 
 # Chạy demo CLI một lệnh vào thư mục output mới
 /Users/long/Desktop/CharacterStudio/.venv/bin/python -m prototype.demo /tmp/assetloom_phase0_demo
+
+# Quét cấu hình PC thật và tự động gợi ý model sinh ảnh theo phong cách game
+python3 -m prototype.hardware_advisor --style painterly
 ```
 
 ## Pilot một concept AI thật trên PC
