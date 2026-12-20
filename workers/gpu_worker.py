@@ -418,6 +418,9 @@ class DiffusersEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
         reference_frame_png: Optional[bytes] = None,
+        ip_adapter_repo: Optional[str] = None,
+        ip_adapter_weight: Optional[str] = None,
+        ip_adapter_scale: float = 0.6,
     ) -> Dict[str, Any]:
         with self._lock:
             master = Image.open(io.BytesIO(master_png)).convert("RGB")
@@ -432,15 +435,24 @@ class DiffusersEngine:
             pipe, load_s = self._load_pipeline("pose", plan)
             import torch  # type: ignore
 
-            gen = torch.Generator(device="cpu").manual_seed(int(seed))
-            pose_prompt = f"{prompt}, action pose: {action}, keep exact character identity and outfit"
+            identity_adapter = "img2img_only"
             pose_kwargs: Dict[str, Any] = {
-                "prompt": pose_prompt,
+                "prompt": f"{prompt}, action pose: {action}, keep exact character identity and outfit",
                 "image": init_img,
                 "strength": float(strength),
                 "num_inference_steps": plan["steps"],
-                "generator": gen,
+                "generator": torch.Generator(device="cpu").manual_seed(int(seed)),
             }
+            if ip_adapter_repo and hasattr(pipe, "load_ip_adapter"):
+                pipe.load_ip_adapter(
+                    ip_adapter_repo,
+                    subfolder="sdxl_models" if "xl" in plan["model_id"].lower() else "models",
+                    weight_name=ip_adapter_weight or "ip-adapter_sdxl.bin",
+                )
+                if hasattr(pipe, "set_ip_adapter_scale"):
+                    pipe.set_ip_adapter_scale(float(ip_adapter_scale))
+                pose_kwargs["ip_adapter_image"] = master
+                identity_adapter = f"ip_adapter:{ip_adapter_repo}@{ip_adapter_scale}"
             if not is_flux_model(plan["model_id"]) and negative_prompt:
                 pose_kwargs["negative_prompt"] = negative_prompt
             t0 = time.perf_counter()
@@ -457,6 +469,7 @@ class DiffusersEngine:
                 "device": self.hw.gpu_name or self.hw.cpu_name,
                 "action": action,
                 "used_reference_frame": reference_frame_png is not None,
+                "identity_adapter": identity_adapter,
                 "width": img.width,
                 "height": img.height,
                 "steps": plan["steps"],
@@ -600,6 +613,9 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     model_id=body.get("model_id"),
                     steps=body.get("steps"),
                     reference_frame_png=ref_png,
+                    ip_adapter_repo=body.get("ip_adapter_repo"),
+                    ip_adapter_weight=body.get("ip_adapter_weight"),
+                    ip_adapter_scale=float(body.get("ip_adapter_scale", 0.6)),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

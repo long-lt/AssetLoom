@@ -29,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Re
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from backend.image_ops import recolor_by_palette
+from backend.image_ops import cutout_solid_background, recolor_by_palette
 from backend.phase4_6 import (
     export_nine_slice_ui,
     generate_vfx_overlay,
@@ -180,6 +180,11 @@ class NineSliceRequest(BaseModel):
     bottom: int = Field(default=16, ge=0)
     preview_width: int = Field(default=480, ge=32, le=2048)
     preview_height: int = Field(default=180, ge=32, le=2048)
+
+
+class CutoutRequest(BaseModel):
+    tolerance: float = Field(default=42.0, gt=0.0, le=255.0)
+    despill_green: bool = True
 
 
 class ExportRequest(BaseModel):
@@ -618,6 +623,39 @@ def create_app(
                 parent_version_id=src["asset_id"],
                 mask_box=box,
                 feather_px=body.feather_px,
+                master_rev=src["master_rev"],
+                master_sha256=src["master_sha256"],
+            )
+            broker.publish("asset_created", asset)
+            return asset
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/assets/{asset_id}/cutout", status_code=201)
+    def cutout_asset(asset_id: str, body: Optional[CutoutRequest] = None) -> Dict[str, Any]:
+        """Deterministic CPU border flood-fill cutout + green despill creating a draft edit."""
+        req = body or CutoutRequest()
+        try:
+            src = store.get_asset(asset_id)
+            orig_png = store.read_blob_verified(src["file_hash"])
+            cut_png = cutout_solid_background(
+                orig_png,
+                tolerance=req.tolerance,
+                despill_green=req.despill_green,
+            )
+            desc = f"cpu_cutout tol={req.tolerance} despill_green={req.despill_green}"
+            asset = store.create_asset_version(
+                project_id=src["project_id"],
+                kind="edit",
+                png_bytes=cut_png,
+                prompt_raw=desc,
+                prompt_sent=desc,
+                seed=src["seed"],
+                provider="cpu_cutout",
+                model="border_floodfill_v1",
+                parent_version_id=src["asset_id"],
                 master_rev=src["master_rev"],
                 master_sha256=src["master_sha256"],
             )

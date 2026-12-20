@@ -10,6 +10,7 @@ Pillow + NumPy; no upstream code copied):
 """
 from __future__ import annotations
 
+from collections import deque
 import io
 import json
 from typing import Any, Dict, Optional, Tuple
@@ -274,4 +275,75 @@ def recolor_by_palette(
 
     buf = io.BytesIO()
     Image.fromarray(out_arr, mode="RGBA").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def cutout_solid_background(
+    png_bytes: bytes,
+    *,
+    tolerance: float = 42.0,
+    despill_green: bool = True,
+) -> bytes:
+    """Deterministic CPU border flood-fill background removal + optional green despill.
+
+    Samples median border RGB as background key, flood-fills connected pixels
+    from image edges within `tolerance`, and clears their alpha to 0 while
+    preserving interior pixels of the same color.
+    """
+    if tolerance <= 0 or tolerance > 255:
+        raise ValueError("tolerance must be in (0, 255]")
+    im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    arr = np.asarray(im, dtype=np.uint8).copy()
+    h, w, _ = arr.shape
+    if h < 2 or w < 2:
+        return png_bytes
+
+    # Sample border pixels to estimate solid/studio background color
+    border_pixels = np.concatenate(
+        [arr[0, :, :3], arr[h - 1, :, :3], arr[:, 0, :3], arr[:, w - 1, :3]],
+        axis=0,
+    ).astype(np.float32)
+    bg_rgb = np.median(border_pixels, axis=0)
+
+    rgb_f = arr[:, :, :3].astype(np.float32)
+    dist = np.linalg.norm(rgb_f - bg_rgb[None, None, :], axis=2)
+    candidate = dist <= float(tolerance)
+
+    visited = np.zeros((h, w), dtype=bool)
+    q: deque[Tuple[int, int]] = deque()
+    for x in range(w):
+        if candidate[0, x] and not visited[0, x]:
+            visited[0, x] = True
+            q.append((0, x))
+        if candidate[h - 1, x] and not visited[h - 1, x]:
+            visited[h - 1, x] = True
+            q.append((h - 1, x))
+    for y in range(h):
+        if candidate[y, 0] and not visited[y, 0]:
+            visited[y, 0] = True
+            q.append((y, 0))
+        if candidate[y, w - 1] and not visited[y, w - 1]:
+            visited[y, w - 1] = True
+            q.append((y, w - 1))
+
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and candidate[ny, nx]:
+                visited[ny, nx] = True
+                q.append((ny, nx))
+
+    arr[visited, 3] = 0
+
+    if despill_green:
+        r = arr[:, :, 0].astype(np.int16)
+        g = arr[:, :, 1].astype(np.int16)
+        b = arr[:, :, 2].astype(np.int16)
+        a = arr[:, :, 3]
+        spill = (g > r + 45) & (g > b + 45) & (g > 150) & (a > 0)
+        if spill.any():
+            arr[spill, 1] = np.maximum(r[spill], b[spill]).astype(np.uint8)
+
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
     return buf.getvalue()

@@ -233,6 +233,32 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             self.assertEqual(mf_man["animations"]["idle"]["source"], "approved_keyframes")
             self.assertEqual(len(mf_man["animations"]["idle"]["frames"]), 2)
 
+            # CPU Cutout removes solid green background and despills edges
+            green_bg_im = Image.new("RGBA", (64, 64), (20, 220, 20, 255))
+            ImageDraw.Draw(green_bg_im).rectangle((16, 12, 48, 56), fill=(45, 95, 160, 255))
+            gbuf = io.BytesIO()
+            green_bg_im.save(gbuf, format="PNG")
+            imp_green = client.post(
+                "/api/projects/svhk_e2e/assets/import",
+                json={
+                    "kind": "concept",
+                    "image_b64": base64.b64encode(gbuf.getvalue()).decode("ascii"),
+                    "prompt_raw": "green bg",
+                },
+            )
+            self.assertEqual(imp_green.status_code, 201)
+            cut_res = client.post(
+                f"/api/assets/{imp_green.json()['asset_id']}/cutout",
+                json={"tolerance": 45.0, "despill_green": True},
+            )
+            self.assertEqual(cut_res.status_code, 201)
+            cut_id = cut_res.json()["asset_id"]
+            self.assertEqual(cut_res.json()["provider"], "cpu_cutout")
+            cut_qa = client.post(f"/api/assets/{cut_id}/qa").json()
+            self.assertTrue(cut_qa["passed"])
+            self.assertEqual(cut_qa["green_spill_pixels"], 0)
+            self.assertLess(cut_qa["alpha_coverage"], 0.6)
+
     def test_anchor_aligned_iou_recolor_and_gpu_worker_flux_helpers(self) -> None:
         from backend.storage import AssetLoomStore
         from prototype.hardware_advisor import HardwareProfile

@@ -162,6 +162,20 @@ export function PhaseToolsPanel({
     }
   }
 
+  async function handleCutout() {
+    if (!selectedAsset) return;
+    try {
+      const created = await api.cutoutAsset(selectedAsset.asset_id, {
+        tolerance: 42,
+        despill_green: true,
+      });
+      onRefresh();
+      onNotify("info", `Đã tách nền RGBA + khử viền xanh -> tạo nháp ${created.asset_id}.`);
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
   async function handleNineSlice() {
     if (!selectedAsset) return;
     try {
@@ -342,6 +356,14 @@ export function PhaseToolsPanel({
                 className="rounded-lg bg-cyan-600 px-2.5 py-1 font-medium text-white hover:bg-cyan-500 disabled:opacity-40"
               >
                 Đổi màu tạo bản nháp
+              </button>
+              <button
+                type="button"
+                disabled={!selectedAsset}
+                onClick={handleCutout}
+                className="rounded-lg bg-emerald-700 px-2.5 py-1 font-medium text-white hover:bg-emerald-600 disabled:opacity-40"
+              >
+                Tách nền Sprite (CPU)
               </button>
             </div>
           </div>

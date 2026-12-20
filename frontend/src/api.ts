@@ -206,6 +206,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<AssetVersion>(r)),
+  cutoutAsset: (assetId: string, payload: { tolerance?: number; despill_green?: boolean } = {}) =>
+    fetch(`/api/assets/${encodeURIComponent(assetId)}/cutout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<AssetVersion>(r)),
   listCharacters: (projectId: string) =>
     fetch(`/api/projects/${encodeURIComponent(projectId)}/characters`).then((r) =>
       handleJson<{ characters: CharacterBible[] }>(r)
