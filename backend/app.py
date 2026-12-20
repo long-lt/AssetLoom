@@ -11,11 +11,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import json
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
@@ -32,7 +34,7 @@ from backend.phase4_6 import (
     pack_animation_atlas,
 )
 from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
-from backend.storage import AssetLoomStore, verify_outside_mask_preserved
+from backend.storage import AssetLoomStore, SAFE_ID_RE, verify_outside_mask_preserved
 from prototype.hardware_advisor import (
     HardwareProfile,
     SUPPORTED_STYLES,
@@ -43,6 +45,7 @@ from prototype.hardware_advisor import (
 
 
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+MAX_B64_IMAGE_LEN = 44_000_000  # ~32 MiB decoded PNG
 
 
 class EventBroker:
@@ -90,7 +93,7 @@ class ProjectCreateRequest(BaseModel):
 
 class AssetImportRequest(BaseModel):
     kind: str = Field(default="concept")
-    image_b64: str = Field(..., min_length=16)
+    image_b64: str = Field(..., min_length=16, max_length=MAX_B64_IMAGE_LEN)
     prompt_raw: str = ""
     prompt_sent: str = ""
     seed: int = 0
@@ -99,8 +102,8 @@ class AssetImportRequest(BaseModel):
     parent_version_id: Optional[str] = None
     reference_frame_id: Optional[str] = None
     action: Optional[str] = None
-    mask_box: Optional[List[int]] = None
-    feather_px: int = Field(default=0, ge=0)
+    mask_box: Optional[List[int]] = Field(default=None, min_length=4, max_length=4)
+    feather_px: int = Field(default=0, ge=0, le=128)
 
 
 class JobCreateRequest(BaseModel):
@@ -117,9 +120,9 @@ class JobCreateRequest(BaseModel):
     master_asset_id: Optional[str] = None
     action: Optional[str] = None
     strength: float = Field(default=0.55, ge=0.1, le=0.95)
-    mask_box: Optional[List[int]] = None
-    mask_b64: Optional[str] = None
-    feather_px: int = Field(default=0, ge=0)
+    mask_box: Optional[List[int]] = Field(default=None, min_length=4, max_length=4)
+    mask_b64: Optional[str] = Field(default=None, max_length=MAX_B64_IMAGE_LEN)
+    feather_px: int = Field(default=0, ge=0, le=128)
 
 
 class CharacterBibleRequest(BaseModel):
@@ -168,7 +171,7 @@ class ExportRequest(BaseModel):
     pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
 
 
-def _call_worker_json(url: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 120.0) -> Dict[str, Any]:
+def _call_worker_json(url: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 600.0) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
@@ -195,6 +198,7 @@ def create_app(
 
     store = AssetLoomStore(resolved_dir)
     broker = EventBroker()
+    job_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="assetloom-job")
     hw_lock = threading.Lock()
     hw_cache: Dict[str, Optional[HardwareProfile]] = {"profile": None}
 
@@ -389,11 +393,8 @@ def create_app(
             proj = store.create_project(**body.model_dump())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        except Exception as exc:
-            if "UNIQUE constraint failed" in str(exc):
-                raise HTTPException(status_code=409, detail=f"Project already exists: {body.project_id}") from exc
-            raise
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail=f"Project already exists: {body.project_id}") from exc
         return proj
 
     @app.get("/api/projects/{project_id}/assets")
@@ -593,12 +594,29 @@ def create_app(
             return {
                 "atlas_id": res["atlas_id"],
                 "png_sha256": res["png_sha256"],
+                "png_url": f"/api/atlases/{res['atlas_id']}/png",
+                "manifest_url": f"/api/atlases/{res['atlas_id']}/manifest",
                 "manifest": res["manifest"],
             }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/atlases/{atlas_id}/{kind}")
+    def download_atlas(atlas_id: str, kind: str) -> Response:
+        if not SAFE_ID_RE.match(atlas_id) or kind not in {"png", "manifest"}:
+            raise HTTPException(status_code=404, detail="Not found")
+        filename = f"{atlas_id}.png" if kind == "png" else f"{atlas_id}.json"
+        path = store.exports_dir / "atlases" / atlas_id / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Atlas file missing")
+        media = "image/png" if kind == "png" else "application/json; charset=utf-8"
+        return Response(
+            content=path.read_bytes(),
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+        )
 
     @app.post("/api/projects/{project_id}/vfx", status_code=201)
     def create_vfx(project_id: str, body: VFXRequest) -> Dict[str, Any]:
@@ -615,12 +633,29 @@ def create_app(
             return {
                 "vfx_id": res["vfx_id"],
                 "png_sha256": res["png_sha256"],
+                "png_url": f"/api/vfx/{res['vfx_id']}/png",
+                "timing_url": f"/api/vfx/{res['vfx_id']}/timing",
                 "timing": res["timing"],
             }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/vfx/{vfx_id}/{kind}")
+    def download_vfx(vfx_id: str, kind: str) -> Response:
+        if not SAFE_ID_RE.match(vfx_id) or kind not in {"png", "timing"}:
+            raise HTTPException(status_code=404, detail="Not found")
+        filename = f"{vfx_id}.png" if kind == "png" else "timing.json"
+        path = store.exports_dir / "vfx" / vfx_id / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="VFX file missing")
+        media = "image/png" if kind == "png" else "application/json; charset=utf-8"
+        return Response(
+            content=path.read_bytes(),
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+        )
 
     @app.post("/api/assets/{asset_id}/nine-slice", status_code=201)
     def create_nine_slice(asset_id: str, body: NineSliceRequest) -> Dict[str, Any]:
@@ -637,11 +672,36 @@ def create_app(
                 bottom=body.bottom,
                 preview_size=(body.preview_width, body.preview_height),
             )
-            return {"slice_id": res["slice_id"], "manifest": res["manifest"]}
+            return {
+                "slice_id": res["slice_id"],
+                "source_url": f"/api/nine-slice/{res['slice_id']}/source",
+                "preview_url": f"/api/nine-slice/{res['slice_id']}/preview",
+                "manifest_url": f"/api/nine-slice/{res['slice_id']}/manifest",
+                "manifest": res["manifest"],
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/nine-slice/{slice_id}/{kind}")
+    def download_nine_slice(slice_id: str, kind: str) -> Response:
+        if not SAFE_ID_RE.match(slice_id) or kind not in {"source", "preview", "manifest"}:
+            raise HTTPException(status_code=404, detail="Not found")
+        if kind == "source":
+            filename, media = f"{slice_id}_source.png", "image/png"
+        elif kind == "preview":
+            filename, media = f"{slice_id}_preview.png", "image/png"
+        else:
+            filename, media = f"{slice_id}.json", "application/json; charset=utf-8"
+        path = store.exports_dir / "nine_slice" / slice_id / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="9-slice file missing")
+        return Response(
+            content=path.read_bytes(),
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+        )
 
     @app.post("/api/projects/{project_id}/jobs", status_code=202)
     def create_job(project_id: str, body: JobCreateRequest) -> Dict[str, Any]:
@@ -653,8 +713,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         job = store.create_job(project_id, body.job_type, body.model_dump())
         broker.publish("job_updated", job)
-        t = threading.Thread(target=_run_job_background, args=(job["job_id"], proj, body), daemon=True)
-        t.start()
+        job_executor.submit(_run_job_background, job["job_id"], proj, body)
         return job
 
     @app.get("/api/jobs")

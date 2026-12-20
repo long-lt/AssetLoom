@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import {
   api,
   AssetVersion,
@@ -43,6 +43,10 @@ export default function App() {
     maskB64: null,
   });
   const [notice, setNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const activeProjectIdRef = useRef(activeProjectId);
+  const selectedAssetIdRef = useRef(selectedAssetId);
+  activeProjectIdRef.current = activeProjectId;
+  selectedAssetIdRef.current = selectedAssetId;
 
   const selectedAsset = assets.find((a) => a.asset_id === selectedAssetId) ?? null;
 
@@ -55,13 +59,16 @@ export default function App() {
       api.listCharacters(projectId),
       api.getPlan(projectId),
     ]);
+    if (activeProjectIdRef.current !== projectId) return;
     setAssets(aRes.assets);
     setJobs(jRes.jobs);
     setExportsList(eRes.exports);
     setCharacters(cRes.characters);
     setPlan(pRes);
-    if (!selectedAssetId && aRes.assets.length > 0) {
-      setSelectedAssetId(aRes.assets[aRes.assets.length - 1].asset_id);
+    const curSel = selectedAssetIdRef.current;
+    const stillExists = curSel ? aRes.assets.some((a) => a.asset_id === curSel) : false;
+    if (!stillExists) {
+      setSelectedAssetId(aRes.assets.length > 0 ? aRes.assets[aRes.assets.length - 1].asset_id : null);
     }
   }
 
@@ -94,10 +101,10 @@ export default function App() {
     es.addEventListener("connected", () => setSseConnected(true));
     es.onerror = () => setSseConnected(false);
     const reloadOnEvent = () => {
-      setActiveProjectId((cur) => {
-        if (cur) refreshProjectData(cur).catch(() => {});
-        return cur;
-      });
+      const cur = activeProjectIdRef.current;
+      if (cur) {
+        refreshProjectData(cur).catch(() => {});
+      }
     };
     es.addEventListener("job_updated", reloadOnEvent);
     es.addEventListener("asset_created", reloadOnEvent);
@@ -107,6 +114,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setSelectedAssetId(null);
     if (activeProjectId) {
       refreshProjectData(activeProjectId).catch((err) =>
         setNotice({ kind: "error", text: (err as Error).message })
@@ -210,6 +218,7 @@ export default function App() {
   async function handleExport(assetId: string) {
     try {
       const exp = await api.exportAsset(assetId);
+      await refreshProjectData(activeProjectId);
       setNotice({
         kind: "info",
         text: `Đã xuất ${exp.export_id} (PNG RGBA nhúng provenance + manifest, SHA-256: ${exp.png_sha256.slice(0, 12)}...).`,

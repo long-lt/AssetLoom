@@ -35,8 +35,11 @@ class TestPhase1StorageAndWorker(unittest.TestCase):
     def test_sqlite_wal_blob_integrity_and_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = AssetLoomStore(Path(tmp))
-            with sqlite3.connect(store.db_path) as conn:
+            conn = sqlite3.connect(store.db_path)
+            try:
                 mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            finally:
+                conn.close()
             self.assertEqual(mode.lower(), "wal")
 
             proj = store.create_project(
@@ -187,13 +190,44 @@ class TestPhase1FastAPIApp(unittest.TestCase):
                 )
                 self.assertEqual(bad.status_code, 403)
 
-                # Create project
+                # Create project + duplicate check
                 p = client.post(
                     "/api/projects",
                     json={"project_id": "p_cel", "name": "Cel Game", "style_guide_id": "cel_v1"},
                     headers={"Origin": "http://127.0.0.1:18780"},
                 )
                 self.assertEqual(p.status_code, 201)
+                dup = client.post(
+                    "/api/projects",
+                    json={"project_id": "p_cel", "name": "Cel Game", "style_guide_id": "cel_v1"},
+                    headers={"Origin": "http://127.0.0.1:18780"},
+                )
+                self.assertEqual(dup.status_code, 409)
+
+                # Reject non-PNG (JPEG) on import
+                jpg_buf = io.BytesIO()
+                Image.new("RGB", (32, 32), (100, 100, 100)).save(jpg_buf, format="JPEG")
+                bad_jpg = client.post(
+                    "/api/projects/p_cel/assets/import",
+                    json={
+                        "kind": "concept",
+                        "image_b64": base64.b64encode(jpg_buf.getvalue()).decode("ascii"),
+                        "prompt_raw": "jpeg",
+                    },
+                )
+                self.assertEqual(bad_jpg.status_code, 400)
+
+                # Reject excessive feather_px and malformed mask_box
+                bad_job = client.post(
+                    "/api/projects/p_cel/jobs",
+                    json={"job_type": "concept", "prompt": "hero", "feather_px": 999},
+                )
+                self.assertEqual(bad_job.status_code, 422)
+                bad_box = client.post(
+                    "/api/projects/p_cel/jobs",
+                    json={"job_type": "inpaint", "prompt": "hero", "mask_box": [1, 2]},
+                )
+                self.assertEqual(bad_box.status_code, 422)
 
                 # Import real PNG draft -> approve -> export
                 png_b64 = base64.b64encode(_make_png((64, 64), (50, 150, 90, 255))).decode("ascii")
@@ -245,6 +279,12 @@ class TestPhase1FastAPIApp(unittest.TestCase):
         finally:
             worker.shutdown()
             worker.server_close()
+
+    def test_gpu_worker_refuses_non_loopback_without_flag(self) -> None:
+        from workers.gpu_worker import main as worker_main
+
+        with self.assertRaises(SystemExit):
+            worker_main(["--host", "0.0.0.0", "--port", "18770"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import {
   api,
   AssetVersion,
@@ -40,6 +40,13 @@ export function PhaseToolsPanel({
   const [vfxMotif, setVfxMotif] = useState("wave");
   const [sliceMargin, setSliceMargin] = useState(16);
   const [phaseOutput, setPhaseOutput] = useState<string>("");
+  const [phaseLinks, setPhaseLinks] = useState<Array<{ label: string; url: string }>>([]);
+
+  useEffect(() => {
+    setQaReport(null);
+    setPhaseOutput("");
+    setPhaseLinks([]);
+  }, [projectId]);
 
   const approvedAssets = assets.filter((a) => a.status === "approved");
 
@@ -98,6 +105,10 @@ export function PhaseToolsPanel({
         cell_size: 320,
       });
       setPhaseOutput(JSON.stringify(res.manifest, null, 2));
+      setPhaseLinks([
+        { label: `Tải Atlas PNG (${res.atlas_id})`, url: res.png_url },
+        { label: "Tải Atlas Manifest JSON", url: res.manifest_url },
+      ]);
       onNotify("info", `Đã đóng gói Animation Atlas ${res.atlas_id} (SHA-256: ${res.png_sha256.slice(0, 12)}...).`);
     } catch (err) {
       onNotify("error", (err as Error).message);
@@ -112,6 +123,10 @@ export function PhaseToolsPanel({
         motif: vfxMotif,
       });
       setPhaseOutput(JSON.stringify(res.timing, null, 2));
+      setPhaseLinks([
+        { label: `Tải VFX PNG (${res.vfx_id})`, url: res.png_url },
+        { label: "Tải timing.json", url: res.timing_url },
+      ]);
       onNotify("info", `Đã tạo VFX Overlay ${res.vfx_id} (${vfxMotif}).`);
     } catch (err) {
       onNotify("error", (err as Error).message);
@@ -128,6 +143,11 @@ export function PhaseToolsPanel({
         bottom: sliceMargin,
       });
       setPhaseOutput(JSON.stringify(res.manifest, null, 2));
+      setPhaseLinks([
+        { label: `Tải 9-Slice Preview PNG (${res.slice_id})`, url: res.preview_url },
+        { label: "Tải Source PNG", url: res.source_url },
+        { label: "Tải 9-Slice Manifest JSON", url: res.manifest_url },
+      ]);
       onNotify("info", `Đã xuất UI 9-Slice ${res.slice_id} (Godot StyleBoxTexture + Unity border).`);
     } catch (err) {
       onNotify("error", (err as Error).message);
@@ -322,6 +342,16 @@ export function PhaseToolsPanel({
                   </a>
                 </div>
               </div>
+            ))}
+          </div>
+        )}
+
+        {phaseLinks.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-3 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px]">
+            {phaseLinks.map((link) => (
+              <a key={link.url} href={link.url} className="text-emerald-400 underline hover:text-emerald-300">
+                {link.label}
+              </a>
             ))}
           </div>
         )}

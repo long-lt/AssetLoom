@@ -267,8 +267,6 @@ def export_nine_slice_ui(
 
     mid_w = pw - left - right
     mid_h = ph - top - bottom
-    cw = w - left - right
-    ch = h - top - bottom
 
     out = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
     # 9 regions: corners (1:1), edges (1D stretch), center (2D stretch)

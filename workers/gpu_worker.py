@@ -44,6 +44,7 @@ from prototype.hardware_advisor import (  # noqa: E402
 )
 
 DEFAULT_WORKER_PORT = 18770
+LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 
 
 def check_ai_runtime() -> Dict[str, Any]:
@@ -139,12 +140,13 @@ class DiffusersEngine:
         }
 
     def _apply_memory_flags(self, pipe: Any, flags: List[str], backend: str) -> None:
-        if "enable_sequential_cpu_offload" in flags and backend == "cuda" and hasattr(pipe, "enable_sequential_cpu_offload"):
+        is_gpu_cuda = backend in {"cuda", "rocm"}
+        if "enable_sequential_cpu_offload" in flags and is_gpu_cuda and hasattr(pipe, "enable_sequential_cpu_offload"):
             pipe.enable_sequential_cpu_offload()
-        elif "enable_model_cpu_offload" in flags and backend == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
+        elif "enable_model_cpu_offload" in flags and is_gpu_cuda and hasattr(pipe, "enable_model_cpu_offload"):
             pipe.enable_model_cpu_offload()
         else:
-            device = "cuda" if backend == "cuda" else "mps" if backend == "mps" else "cpu"
+            device = "cuda" if is_gpu_cuda else "mps" if backend == "mps" else "cpu"
             pipe.to(device)
         if "enable_vae_tiling" in flags and hasattr(pipe, "enable_vae_tiling"):
             pipe.enable_vae_tiling()
@@ -152,6 +154,13 @@ class DiffusersEngine:
             pipe.enable_vae_slicing()
         if "enable_attention_slicing" in flags and hasattr(pipe, "enable_attention_slicing"):
             pipe.enable_attention_slicing()
+        if "lcm_scheduler" in flags and hasattr(pipe, "scheduler"):
+            try:
+                from diffusers import LCMScheduler  # type: ignore
+
+                pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
+            except Exception:
+                pass
 
     def _load_pipeline(self, task: str, plan: Dict[str, Any]) -> Tuple[Any, float]:
         rt = check_ai_runtime()
@@ -174,10 +183,30 @@ class DiffusersEngine:
             return self._pipeline, 0.0
 
         dtype = torch.float32
-        if plan["precision"] == "fp16" and plan["backend"] in {"cuda", "mps", "rocm"}:
-            dtype = torch.float16
-        elif plan["precision"] == "bf16" and plan["backend"] in {"cuda", "mps", "rocm"}:
-            dtype = torch.bfloat16
+        kwargs: Dict[str, Any] = {"use_safetensors": True}
+        if plan["precision"] == "nf4_4bit" or "quantize_nf4" in plan["memory_flags"]:
+            try:
+                from diffusers import BitsAndBytesConfig  # type: ignore
+            except Exception as exc:
+                raise RuntimeError(
+                    "Selected plan requires 4-bit NF4 quantization (bitsandbytes + diffusers BitsAndBytesConfig), "
+                    "which is not installed. Install bitsandbytes or select an FP16 SDXL/SD1.5 model."
+                ) from exc
+            dtype = torch.bfloat16 if plan["backend"] in {"cuda", "rocm"} else torch.float16
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=dtype,
+            )
+            kwargs["torch_dtype"] = dtype
+        else:
+            if plan["precision"] == "fp16" and plan["backend"] in {"cuda", "mps", "rocm"}:
+                dtype = torch.float16
+            elif plan["precision"] == "bf16" and plan["backend"] in {"cuda", "mps", "rocm"}:
+                dtype = torch.bfloat16
+            kwargs["torch_dtype"] = dtype
+            if dtype == torch.float16:
+                kwargs["variant"] = "fp16"
 
         if task == "inpaint":
             cls = AutoPipelineForInpainting
@@ -186,14 +215,14 @@ class DiffusersEngine:
         else:
             cls = AutoPipelineForText2Image
         t0 = time.perf_counter()
-        kwargs: Dict[str, Any] = {"torch_dtype": dtype, "use_safetensors": True}
-        if dtype == torch.float16:
-            kwargs["variant"] = "fp16"
         try:
             pipe = cls.from_pretrained(plan["model_id"], **kwargs)
         except Exception:
-            kwargs.pop("variant", None)
-            pipe = cls.from_pretrained(plan["model_id"], **kwargs)
+            if "variant" in kwargs:
+                kwargs.pop("variant", None)
+                pipe = cls.from_pretrained(plan["model_id"], **kwargs)
+            else:
+                raise
         self._apply_memory_flags(pipe, plan["memory_flags"], plan["backend"])
         load_s = round(time.perf_counter() - t0, 2)
         self._pipeline = pipe
@@ -218,7 +247,7 @@ class DiffusersEngine:
             pipe, load_s = self._load_pipeline("concept", plan)
             import torch  # type: ignore
 
-            if plan["backend"] == "cuda" and torch.cuda.is_available():
+            if plan["backend"] in {"cuda", "rocm"} and torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
             gen = torch.Generator(device="cpu").manual_seed(int(seed))
             t0 = time.perf_counter()
@@ -232,7 +261,7 @@ class DiffusersEngine:
                     guidance_scale=guidance_scale,
                     generator=gen,
                 ).images[0].convert("RGBA")
-            if plan["backend"] == "cuda" and torch.cuda.is_available():
+            if plan["backend"] in {"cuda", "rocm"} and torch.cuda.is_available():
                 torch.cuda.synchronize()
                 peak_mib = round(torch.cuda.max_memory_allocated() / 1048576, 1)
             else:
@@ -515,7 +544,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="AssetLoom Hardware-Aware GPU Worker HTTP Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_WORKER_PORT)
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Explicitly allow binding a non-loopback address (for trusted LAN GPU workers).",
+    )
     args = parser.parse_args(argv)
+    if args.host not in LOOPBACK_HOSTNAMES and not args.allow_remote:
+        raise SystemExit(
+            f"Refusing to bind non-loopback host {args.host!r} without --allow-remote"
+        )
     server = GPUWorkerHTTPServer((args.host, args.port))
     print(
         f"AssetLoom GPU Worker listening on http://{args.host}:{args.port} "

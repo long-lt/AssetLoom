@@ -154,8 +154,9 @@ def estimate_production_plan(
     total_keyframes = expected_roster_size * keyframes_per_char
     est_gpu_hours = round((total_keyframes * seconds_per_keyframe_gpu) / 3600.0, 2)
     est_review_hours = round((expected_roster_size * minutes_per_character_review) / 60.0, 2)
-    # Approximate uncompressed RGBA atlas bytes per character (38 frames @ cell_size^2)
-    atlas_mb_per_char = round((38 * cell_size * cell_size * 4) / (1024 * 1024), 2)
+    # Approximate uncompressed RGBA atlas bytes per character based on action frame count
+    atlas_frames = max(12, total_actions * frames_per_action)
+    atlas_mb_per_char = round((atlas_frames * cell_size * cell_size * 4) / (1024 * 1024), 2)
     est_storage_gb = round((expected_roster_size * atlas_mb_per_char * 0.35) / 1024.0, 2)
 
     warnings: List[str] = []

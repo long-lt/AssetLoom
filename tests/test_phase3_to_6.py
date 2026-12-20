@@ -125,7 +125,7 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             self.assertEqual(cb.status_code, 201)
             self.assertEqual(cb.json()["master_asset_id"], master_id)
 
-            # Phase 4: Animation Atlas Packer
+            # Phase 4: Animation Atlas Packer + Download
             atlas = client.post(
                 "/api/projects/svhk_e2e/atlas",
                 json={"asset_id": master_id, "character_name": "VN-029", "cell_size": 320},
@@ -133,16 +133,20 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             self.assertEqual(atlas.status_code, 201)
             self.assertEqual(atlas.json()["manifest"]["meta"]["frame_count"], 12)
             self.assertEqual(set(atlas.json()["manifest"]["animations"]), {"idle", "attack", "hit"})
+            self.assertEqual(client.get(atlas.json()["png_url"]).status_code, 200)
+            self.assertEqual(client.get(atlas.json()["manifest_url"]).status_code, 200)
 
-            # Phase 5: VFX Overlay Generator
+            # Phase 5: VFX Overlay Generator + Download
             vfx = client.post(
                 "/api/projects/svhk_e2e/vfx",
                 json={"skill_name": "Nam Quoc Son Ha", "motif": "wave", "size": 256},
             )
             self.assertEqual(vfx.status_code, 201)
             self.assertEqual(vfx.json()["timing"]["layer"], "overlay")
+            self.assertEqual(client.get(vfx.json()["png_url"]).status_code, 200)
+            self.assertEqual(client.get(vfx.json()["timing_url"]).status_code, 200)
 
-            # Phase 6: UI 9-Slice
+            # Phase 6: UI 9-Slice + Download
             ns = client.post(
                 f"/api/assets/{master_id}/nine-slice",
                 json={"left": 16, "right": 16, "top": 16, "bottom": 16, "preview_width": 256, "preview_height": 128},
@@ -150,6 +154,21 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             self.assertEqual(ns.status_code, 201)
             self.assertEqual(ns.json()["manifest"]["unity_sprite_border"], [16, 16, 16, 16])
             self.assertEqual(ns.json()["manifest"]["godot_stylebox_texture"]["texture_margin_left"], 16)
+            self.assertEqual(client.get(ns.json()["preview_url"]).status_code, 200)
+            self.assertEqual(client.get(ns.json()["source_url"]).status_code, 200)
+            self.assertEqual(client.get(ns.json()["manifest_url"]).status_code, 200)
+
+            # Character Bible rejects nonexistent turnaround asset
+            bad_cb = client.post(
+                "/api/projects/svhk_e2e/characters",
+                json={
+                    "character_id": "VN-030",
+                    "name": "Bad Turnaround",
+                    "canonical_prompt": "hero",
+                    "turnaround_asset_ids": ["ast_does_not_exist"],
+                },
+            )
+            self.assertEqual(bad_cb.status_code, 404)
 
 
 if __name__ == "__main__":

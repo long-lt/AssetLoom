@@ -47,12 +47,16 @@ AssetLoom/
 ### 1. Chạy Studio đầy đủ (Phase 1–6)
 
 ```bash
+# Cài dependency backend vào môi trường ảo (một lần)
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\pip.exe install -r requirements.txt
+# macOS / Linux:      .venv/bin/pip install -r requirements.txt
+
 # Terminal 1: Khởi động GPU Worker (tự nhận cấu hình PC/Mac qua hardware_advisor)
-python3 workers/gpu_worker.py --host 127.0.0.1 --port 18770
+python workers/gpu_worker.py --host 127.0.0.1 --port 18770
 
 # Terminal 2: Khởi động Backend FastAPI (SQLite WAL + SHA-256 + SSE)
-/Users/long/Desktop/CharacterStudio/.venv/bin/python -m backend.app \
-  --host 127.0.0.1 --port 18780 --gpu-worker-url http://127.0.0.1:18770
+python -m backend.app --host 127.0.0.1 --port 18780 --gpu-worker-url http://127.0.0.1:18770
 
 # Terminal 3: Khởi động Frontend Studio (http://127.0.0.1:5173)
 cd frontend && npm install && npm run dev
@@ -70,7 +74,7 @@ python3 -m prototype.hardware_advisor --style painterly
 ### 3. Chạy Phase 0 Web Pilot (offline mock)
 
 ```bash
-/Users/long/Desktop/CharacterStudio/.venv/bin/python -m prototype.webapp --host 127.0.0.1 --port 18761
+python -m prototype.webapp --host 127.0.0.1 --port 18761
 ```
 
 Mở `http://127.0.0.1:18761/`. Cổng mặc định là cố định; nếu cổng bận ứng dụng sẽ báo lỗi rõ ràng và không tự nhảy sang cổng khác.
@@ -78,8 +82,8 @@ Mở `http://127.0.0.1:18761/`. Cổng mặc định là cố định; nếu c�
 ### 4. Chạy kiểm thử & build
 
 ```bash
-# Toàn bộ 26 Python unit & integration tests
-/Users/long/Desktop/CharacterStudio/.venv/bin/python -m unittest discover -s tests -v
+# Toàn bộ Python unit & integration tests
+python -m unittest discover -s tests -v
 
 # Build kiểm tra TypeScript & Vite Frontend
 cd frontend && npm run build

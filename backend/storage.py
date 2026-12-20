@@ -182,7 +182,10 @@ class AssetLoomStore:
 
     def write_blob(self, png_bytes: bytes) -> Tuple[str, int, int]:
         im = Image.open(io.BytesIO(png_bytes))
+        fmt = im.format
         im.verify()
+        if fmt != "PNG":
+            raise ValueError(f"Only PNG images are supported (got {fmt or 'unknown'})")
         im = Image.open(io.BytesIO(png_bytes))
         width, height = im.size
         digest = sha256_bytes(png_bytes)
@@ -622,6 +625,11 @@ class AssetLoomStore:
             master = self.get_asset(master_asset_id)
             if master["project_id"] != project_id or master["status"] != "approved":
                 raise ValueError("master_asset_id must be an approved asset in the same project")
+        if turnaround_asset_ids:
+            for tid in turnaround_asset_ids:
+                t_asset = self.get_asset(tid)
+                if t_asset["project_id"] != project_id:
+                    raise ValueError(f"turnaround asset {tid!r} does not belong to project {project_id!r}")
         now = utc_now()
         with self._lock, self._connect() as conn:
             conn.execute(

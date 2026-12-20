@@ -36,7 +36,7 @@ export interface AssetVersion {
 export interface JobRecord {
   job_id: string;
   project_id: string;
-  job_type: "concept" | "inpaint";
+  job_type: "concept" | "inpaint" | "pose";
   status: "queued" | "running" | "succeeded" | "failed";
   result_asset_id: string | null;
   error_message: string | null;
@@ -215,17 +215,41 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ atlas_id: string; png_sha256: string; manifest: Record<string, unknown> }>(r)),
+    }).then((r) =>
+      handleJson<{
+        atlas_id: string;
+        png_sha256: string;
+        png_url: string;
+        manifest_url: string;
+        manifest: Record<string, unknown>;
+      }>(r)
+    ),
   generateVfx: (projectId: string, payload: Record<string, unknown>) =>
     fetch(`/api/projects/${encodeURIComponent(projectId)}/vfx`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ vfx_id: string; png_sha256: string; timing: Record<string, unknown> }>(r)),
+    }).then((r) =>
+      handleJson<{
+        vfx_id: string;
+        png_sha256: string;
+        png_url: string;
+        timing_url: string;
+        timing: Record<string, unknown>;
+      }>(r)
+    ),
   sliceNine: (assetId: string, payload: Record<string, unknown>) =>
     fetch(`/api/assets/${encodeURIComponent(assetId)}/nine-slice`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ slice_id: string; manifest: Record<string, unknown> }>(r)),
+    }).then((r) =>
+      handleJson<{
+        slice_id: string;
+        source_url: string;
+        preview_url: string;
+        manifest_url: string;
+        manifest: Record<string, unknown>;
+      }>(r)
+    ),
 };

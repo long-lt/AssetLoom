@@ -25,6 +25,8 @@ def _binary_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     """Fast box/square dilation by `radius` pixels using NumPy (no SciPy required)."""
     if radius <= 0:
         return mask.copy()
+    h, w = mask.shape
+    radius = min(radius, max(h, w))
     out = mask.copy()
     # Horizontal pass
     h_out = np.zeros_like(out)
@@ -59,8 +61,8 @@ def build_mask(
     Every pixel where `support` is False is guaranteed to have mask value == 0.
     """
     w, h = size
-    if feather_px < 0:
-        raise ValueError("feather_px must be >= 0")
+    if feather_px < 0 or feather_px > 128:
+        raise ValueError("feather_px must be between 0 and 128")
     if mask_box is None and mask_png is None:
         raise ValueError("Either mask_box or mask_png is required")
 

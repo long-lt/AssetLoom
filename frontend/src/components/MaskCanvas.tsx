@@ -37,6 +37,8 @@ export function MaskCanvas({
   const [brushSize, setBrushSize] = useState(24);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
   const [rect, setRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const strokesRef = useRef<Stroke[]>([]);
+  const rectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const drawingRef = useRef(false);
   const startRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -49,13 +51,22 @@ export function MaskCanvas({
     img.crossOrigin = "anonymous";
     img.onload = () => setImgEl(img);
     img.src = imageUrl;
+    strokesRef.current = [];
+    rectRef.current = null;
     setStrokes([]);
     setRect(null);
     onMaskChange({ mode: tool, maskBox: null, maskB64: null });
   }, [imageUrl]);
 
-  const scaleX = imageWidth > 0 ? imageWidth / STAGE_SIZE : 1;
-  const scaleY = imageHeight > 0 ? imageHeight / STAGE_SIZE : 1;
+  // Preserve real image aspect ratio inside STAGE_SIZE x STAGE_SIZE bounding box
+  const fitScale =
+    imageWidth > 0 && imageHeight > 0
+      ? Math.min(STAGE_SIZE / imageWidth, STAGE_SIZE / imageHeight)
+      : 1;
+  const stageW = imageWidth > 0 ? Math.max(1, Math.round(imageWidth * fitScale)) : STAGE_SIZE;
+  const stageH = imageHeight > 0 ? Math.max(1, Math.round(imageHeight * fitScale)) : STAGE_SIZE;
+  const scaleX = imageWidth > 0 ? imageWidth / stageW : 1;
+  const scaleY = imageHeight > 0 ? imageHeight / stageH : 1;
 
   function exportBrushMask(nextStrokes: Stroke[]): string | null {
     if (!nextStrokes.length || imageWidth <= 0 || imageHeight <= 0) return null;
@@ -87,11 +98,14 @@ export function MaskCanvas({
     if (!pos || !imgEl) return;
     drawingRef.current = true;
     if (tool === "brush") {
-      const next = [...strokes, { points: [pos.x, pos.y, pos.x + 0.1, pos.y + 0.1], size: brushSize }];
+      const next = [...strokesRef.current, { points: [pos.x, pos.y, pos.x + 0.1, pos.y + 0.1], size: brushSize }];
+      strokesRef.current = next;
       setStrokes(next);
     } else {
       startRef.current = pos;
-      setRect({ x: pos.x, y: pos.y, w: 0, h: 0 });
+      const initialRect = { x: pos.x, y: pos.y, w: 0, h: 0 };
+      rectRef.current = initialRect;
+      setRect(initialRect);
     }
   }
 
@@ -100,18 +114,21 @@ export function MaskCanvas({
     const pos = e.target.getStage()?.getPointerPosition();
     if (!pos) return;
     if (tool === "brush") {
-      setStrokes((prev) => {
-        if (!prev.length) return prev;
-        const last = prev[prev.length - 1];
-        const updated = { ...last, points: [...last.points, pos.x, pos.y] };
-        return [...prev.slice(0, -1), updated];
-      });
+      const prev = strokesRef.current;
+      if (!prev.length) return;
+      const last = prev[prev.length - 1];
+      const updated = { ...last, points: [...last.points, pos.x, pos.y] };
+      const next = [...prev.slice(0, -1), updated];
+      strokesRef.current = next;
+      setStrokes(next);
     } else if (startRef.current) {
       const x = Math.min(startRef.current.x, pos.x);
       const y = Math.min(startRef.current.y, pos.y);
       const w = Math.abs(pos.x - startRef.current.x);
       const h = Math.abs(pos.y - startRef.current.y);
-      setRect({ x, y, w, h });
+      const nextRect = { x, y, w, h };
+      rectRef.current = nextRect;
+      setRect(nextRect);
     }
   }
 
@@ -119,17 +136,20 @@ export function MaskCanvas({
     if (!drawingRef.current) return;
     drawingRef.current = false;
     if (tool === "brush") {
-      onMaskChange({ mode: "brush", maskBox: null, maskB64: exportBrushMask(strokes) });
-    } else if (rect && rect.w >= 4 && rect.h >= 4) {
-      const x0 = Math.max(0, Math.round(rect.x * scaleX));
-      const y0 = Math.max(0, Math.round(rect.y * scaleY));
-      const x1 = Math.min(imageWidth, Math.round((rect.x + rect.w) * scaleX));
-      const y1 = Math.min(imageHeight, Math.round((rect.y + rect.h) * scaleY));
+      onMaskChange({ mode: "brush", maskBox: null, maskB64: exportBrushMask(strokesRef.current) });
+    } else if (rectRef.current && rectRef.current.w >= 4 && rectRef.current.h >= 4) {
+      const r = rectRef.current;
+      const x0 = Math.max(0, Math.round(r.x * scaleX));
+      const y0 = Math.max(0, Math.round(r.y * scaleY));
+      const x1 = Math.min(imageWidth, Math.round((r.x + r.w) * scaleX));
+      const y1 = Math.min(imageHeight, Math.round((r.y + r.h) * scaleY));
       onMaskChange({ mode: "rect", maskBox: [x0, y0, x1, y1], maskB64: null });
     }
   }
 
   function clearMask() {
+    strokesRef.current = [];
+    rectRef.current = null;
     setStrokes([]);
     setRect(null);
     onMaskChange({ mode: tool, maskBox: null, maskB64: null });
@@ -144,7 +164,9 @@ export function MaskCanvas({
             type="button"
             onClick={() => {
               setTool("brush");
+              rectRef.current = null;
               setRect(null);
+              onMaskChange({ mode: "brush", maskBox: null, maskB64: exportBrushMask(strokesRef.current) });
             }}
             className={`rounded px-2.5 py-1 ${tool === "brush" ? "bg-sky-600 text-white" : "bg-slate-800 text-slate-300"}`}
           >
@@ -154,7 +176,9 @@ export function MaskCanvas({
             type="button"
             onClick={() => {
               setTool("rect");
+              strokesRef.current = [];
               setStrokes([]);
+              onMaskChange({ mode: "rect", maskBox: null, maskB64: null });
             }}
             className={`rounded px-2.5 py-1 ${tool === "rect" ? "bg-sky-600 text-white" : "bg-slate-800 text-slate-300"}`}
           >
@@ -201,15 +225,16 @@ export function MaskCanvas({
           </div>
         ) : (
           <Stage
-            width={STAGE_SIZE}
-            height={STAGE_SIZE}
+            width={stageW}
+            height={stageH}
             onMouseDown={handlePointerDown}
             onMouseMove={handlePointerMove}
             onMouseUp={handlePointerUp}
+            onMouseLeave={handlePointerUp}
             className="cursor-crosshair"
           >
             <Layer>
-              {imgEl && <KonvaImage image={imgEl} width={STAGE_SIZE} height={STAGE_SIZE} />}
+              {imgEl && <KonvaImage image={imgEl} width={stageW} height={stageH} />}
             </Layer>
             <Layer>
               {strokes.map((s, idx) => (
