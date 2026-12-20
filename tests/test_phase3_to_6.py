@@ -30,12 +30,35 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
         self.assertTrue(qa_ok["passed"])
         self.assertEqual(qa_ok["green_spill_pixels"], 0)
         self.assertEqual(qa_ok["silhouette_iou"], 1.0)
+        self.assertEqual(qa_ok["embedding_similarity"], 1.0)
+        self.assertEqual(qa_ok["embedding_method"], "cpu_spatial_color_hist_v1")
         self.assertEqual(qa_ok["palette_distance"], 0.0)
 
         dirty = _make_sprite_png(fill=(43, 76, 126, 255), green_spill=True)
         qa_bad = evaluate_asset_qa(dirty, reference_png=clean, locked_palette_hex=["#2B4C7E"])
         self.assertFalse(qa_bad["passed"])
         self.assertGreater(qa_bad["green_spill_pixels"], 60)
+        self.assertLess(qa_bad["embedding_similarity"], 1.0)
+
+        # Outside-mask QA check: green spill is inside (32, 20, 60, 45) -> outside mask is 100% preserved
+        qa_masked_ok = evaluate_asset_qa(
+            dirty,
+            reference_png=clean,
+            mask_box=(32, 20, 61, 46),
+            feather_px=0,
+        )
+        self.assertTrue(qa_masked_ok["outside_mask_preserved"])
+        self.assertEqual(qa_masked_ok["outside_mask_rgb_diff"], 0.0)
+
+        # If mask excludes the modified region, outside_mask_preserved must be False
+        qa_masked_fail = evaluate_asset_qa(
+            dirty,
+            reference_png=clean,
+            mask_box=(70, 70, 90, 90),
+            feather_px=0,
+        )
+        self.assertFalse(qa_masked_fail["outside_mask_preserved"])
+        self.assertGreater(qa_masked_fail["outside_mask_rgb_diff"], 0.0)
 
     def test_fastapi_phase2_to_6_full_pipeline(self) -> None:
         try:

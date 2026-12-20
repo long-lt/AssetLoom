@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
+from backend.image_ops import build_mask
+
 
 def _load_rgba(png_bytes: bytes) -> np.ndarray:
     im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
@@ -93,12 +95,79 @@ def _compute_palette_distance(arr: np.ndarray, palette_hex: List[str]) -> Option
     return round(float(min_dists.mean()), 2)
 
 
+def _compute_cpu_embedding(arr: np.ndarray) -> np.ndarray:
+    """Deterministic CPU-only 112-dim visual descriptor (spatial RGB + color hist + edge energy).
+
+    Runs strictly on CPU without competing for GPU VRAM.
+    """
+    fg = arr[:, :, 3] > 16
+    if fg.any():
+        ys, xs = np.where(fg)
+        crop = arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    else:
+        crop = arr
+    im = Image.fromarray(crop, mode="RGBA").resize((32, 32), Image.Resampling.BILINEAR)
+    small = np.asarray(im, dtype=np.float32)
+    rgb = small[:, :, :3] / 255.0
+    alpha_w = (small[:, :, 3] > 16).astype(np.float32)
+
+    # 4x4 spatial mean RGB (48 dims)
+    spatial_feats: List[float] = []
+    for gy in range(4):
+        for gx in range(4):
+            patch = rgb[gy * 8 : (gy + 1) * 8, gx * 8 : (gx + 1) * 8]
+            w = alpha_w[gy * 8 : (gy + 1) * 8, gx * 8 : (gx + 1) * 8]
+            denom = float(w.sum())
+            if denom > 0:
+                mean_c = (patch * w[:, :, None]).sum(axis=(0, 1)) / denom
+            else:
+                mean_c = np.zeros(3, dtype=np.float32)
+            spatial_feats.extend(mean_c.tolist())
+
+    # 16-bin RGB histograms over foreground (48 dims)
+    fg_rgb = rgb[alpha_w > 0]
+    if fg_rgb.size == 0:
+        fg_rgb = rgb.reshape(-1, 3)
+    hist_feats: List[float] = []
+    for c in range(3):
+        h, _ = np.histogram(fg_rgb[:, c], bins=16, range=(0.0, 1.0))
+        h = h.astype(np.float32)
+        h_sum = float(h.sum())
+        if h_sum > 0:
+            h /= h_sum
+        hist_feats.extend(h.tolist())
+
+    # 4x4 spatial luminance gradient energy (16 dims)
+    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    gx_arr = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+    gy_arr = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
+    grad = gx_arr + gy_arr
+    grad_feats: List[float] = []
+    for gy in range(4):
+        for gx in range(4):
+            grad_feats.append(float(grad[gy * 8 : (gy + 1) * 8, gx * 8 : (gx + 1) * 8].mean()))
+
+    vec = np.array(spatial_feats + hist_feats + grad_feats, dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-8 else vec
+
+
+def _compute_embedding_similarity(a: np.ndarray, b: np.ndarray) -> Tuple[float, str]:
+    va = _compute_cpu_embedding(a)
+    vb = _compute_cpu_embedding(b)
+    sim = float(np.clip(np.dot(va, vb), 0.0, 1.0))
+    return round(sim, 4), "cpu_spatial_color_hist_v1"
+
+
 def evaluate_asset_qa(
     png_bytes: bytes,
     *,
     reference_png: Optional[bytes] = None,
     locked_palette_hex: Optional[List[str]] = None,
     pivot: Tuple[float, float] = (0.5, 0.9375),
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    mask_png: Optional[bytes] = None,
+    feather_px: int = 0,
 ) -> Dict[str, Any]:
     """Run deterministic CPU QA checks on a PNG asset."""
     arr = _load_rgba(png_bytes)
@@ -136,9 +205,14 @@ def evaluate_asset_qa(
 
     silhouette_iou: Optional[float] = None
     ref_mean_rgb_diff: Optional[float] = None
+    embedding_similarity: Optional[float] = None
+    embedding_method: Optional[str] = None
+    outside_mask_rgb_diff: Optional[float] = None
+    outside_mask_preserved: Optional[bool] = None
     if reference_png is not None:
         ref_arr = _load_rgba(reference_png)
         silhouette_iou = _compute_silhouette_iou(arr, ref_arr, pivot=pivot)
+        embedding_similarity, embedding_method = _compute_embedding_similarity(arr, ref_arr)
         if ref_arr.shape == arr.shape:
             both = (arr[:, :, 3] > 127) & (ref_arr[:, :, 3] > 127)
             if both.any():
@@ -147,6 +221,24 @@ def evaluate_asset_qa(
                     axis=1,
                 )
                 ref_mean_rgb_diff = round(float(diff.mean()), 2)
+            if mask_box is not None or mask_png is not None:
+                _, support = build_mask(
+                    (w, h), mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+                )
+                outside = ~support
+                outside_mask_preserved = bool(np.array_equal(arr[outside], ref_arr[outside]))
+                if outside.any():
+                    out_diff = np.linalg.norm(
+                        arr[outside][:, :3].astype(np.float32) - ref_arr[outside][:, :3].astype(np.float32),
+                        axis=1,
+                    )
+                    outside_mask_rgb_diff = round(float(out_diff.mean()), 4)
+                else:
+                    outside_mask_rgb_diff = 0.0
+                if not outside_mask_preserved:
+                    issues.append(
+                        f"Phát hiện sai lệch pixel ngoài vùng mask + feather ({outside_mask_rgb_diff} RGB diff)."
+                    )
 
     palette_dist = _compute_palette_distance(arr, locked_palette_hex or [])
     if palette_dist is not None and palette_dist > 85.0:
@@ -166,6 +258,10 @@ def evaluate_asset_qa(
         "green_spill_pixels": green_spill,
         "silhouette_iou": silhouette_iou,
         "reference_rgb_diff": ref_mean_rgb_diff,
+        "embedding_similarity": embedding_similarity,
+        "embedding_method": embedding_method,
+        "outside_mask_rgb_diff": outside_mask_rgb_diff,
+        "outside_mask_preserved": outside_mask_preserved,
         "palette_distance": palette_dist,
         "issues": issues,
     }

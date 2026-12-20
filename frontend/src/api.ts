@@ -109,6 +109,10 @@ export interface QAReport {
   green_spill_pixels: number;
   silhouette_iou: number | null;
   reference_rgb_diff: number | null;
+  embedding_similarity: number | null;
+  embedding_method: string | null;
+  outside_mask_rgb_diff: number | null;
+  outside_mask_preserved: boolean | null;
   palette_distance: number | null;
   issues: string[];
 }

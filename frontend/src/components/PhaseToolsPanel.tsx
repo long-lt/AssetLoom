@@ -259,10 +259,20 @@ export function PhaseToolsPanel({
                 {(qaReport.alpha_coverage * 100).toFixed(1)}% · Green spill:{" "}
                 {qaReport.green_spill_pixels}px · Lệch chân: {qaReport.foot_offset_px ?? "N/A"}px
               </div>
-              {qaReport.palette_distance !== null && (
+              {(qaReport.palette_distance !== null || qaReport.embedding_similarity !== null) && (
                 <div className="text-slate-300">
-                  Khoảng cách bảng màu: {qaReport.palette_distance} · Silhouette IoU:{" "}
-                  {qaReport.silhouette_iou ?? "N/A"}
+                  Bảng màu: {qaReport.palette_distance ?? "N/A"} · Silhouette IoU:{" "}
+                  {qaReport.silhouette_iou ?? "N/A"} · Embedding:{" "}
+                  {qaReport.embedding_similarity ?? "N/A"}
+                  {qaReport.outside_mask_preserved !== null && (
+                    <>
+                      {" "}
+                      · Ngoài mask:{" "}
+                      {qaReport.outside_mask_preserved
+                        ? "100% nguyên vẹn"
+                        : `Lệch (${qaReport.outside_mask_rgb_diff})`}
+                    </>
+                  )}
                 </div>
               )}
               {qaReport.issues.length > 0 && (

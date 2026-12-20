@@ -143,6 +143,9 @@ class QARequest(BaseModel):
     locked_palette: List[str] = Field(default_factory=list)
     pivot_x: float = Field(default=0.5, ge=0.0, le=1.0)
     pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
+    mask_box: Optional[List[int]] = Field(default=None, min_length=4, max_length=4)
+    mask_b64: Optional[str] = Field(default=None, max_length=MAX_B64_IMAGE_LEN)
+    feather_px: Optional[int] = Field(default=None, ge=0, le=128)
 
 
 class AtlasPackRequest(BaseModel):
@@ -555,11 +558,22 @@ def create_app(
             if req.reference_asset_id:
                 ref_asset = store.get_asset(req.reference_asset_id)
                 ref_bytes = store.read_blob_verified(ref_asset["file_hash"])
+            raw_box = req.mask_box if req.mask_box is not None else asset.get("mask_box")
+            box: Optional[Tuple[int, int, int, int]] = (
+                (int(raw_box[0]), int(raw_box[1]), int(raw_box[2]), int(raw_box[3]))
+                if raw_box and len(raw_box) == 4
+                else None
+            )
+            mask_png = base64.b64decode(req.mask_b64) if req.mask_b64 else None
+            feather = req.feather_px if req.feather_px is not None else int(asset.get("feather_px") or 0)
             return evaluate_asset_qa(
                 png_bytes,
                 reference_png=ref_bytes,
                 locked_palette_hex=req.locked_palette,
                 pivot=(req.pivot_x, req.pivot_y),
+                mask_box=box,
+                mask_png=mask_png,
+                feather_px=feather,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
