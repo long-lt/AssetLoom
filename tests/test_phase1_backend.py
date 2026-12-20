@@ -15,6 +15,11 @@ from urllib.request import Request, urlopen
 
 from PIL import Image
 
+from backend.image_ops import (
+    embed_png_metadata,
+    infill_masked_region,
+    read_png_metadata,
+)
 from backend.storage import AssetLoomStore, verify_outside_mask_preserved
 from workers.gpu_worker import GPUWorkerHTTPServer, apply_mask_composite, check_ai_runtime
 
@@ -74,6 +79,11 @@ class TestPhase1StorageAndWorker(unittest.TestCase):
             self.assertTrue(exp1.manifest_path.is_file())
             self.assertEqual(exp1.manifest["pivot"], {"x": 0.5, "y": 0.9375})
             self.assertEqual(exp1.manifest["file_hash"], exp1.png_sha256)
+            embedded = read_png_metadata(exp1.png_path.read_bytes())
+            self.assertIsNotNone(embedded)
+            assert embedded is not None
+            self.assertEqual(embedded["asset_id"], approved["asset_id"])
+            self.assertEqual(embedded["master_rev"], 1)
 
             # Tamper blob on disk -> integrity check must fail
             blob_path = store.blobs_dir / draft["file_hash"][:2] / f"{draft['file_hash']}.png"
@@ -93,6 +103,26 @@ class TestPhase1StorageAndWorker(unittest.TestCase):
             self.assertEqual(im.getpixel((32, 32)), (240, 10, 10, 255))
             # Far outside must remain original
             self.assertEqual(im.getpixel((0, 0)), (10, 20, 30, 255))
+
+    def test_freehand_mask_infill_and_png_metadata_roundtrip(self) -> None:
+        orig = _make_png((64, 64), (20, 60, 120, 255))
+        gen = _make_png((64, 64), (220, 40, 40, 255))
+        # Build a circular freehand mask PNG
+        mask_im = Image.new("L", (64, 64), 0)
+        from PIL import ImageDraw
+        ImageDraw.Draw(mask_im).ellipse((20, 20, 44, 44), fill=255)
+        buf = io.BytesIO()
+        mask_im.save(buf, format="PNG")
+        mask_png = buf.getvalue()
+
+        infilled = infill_masked_region(orig, mask_png=mask_png, feather_px=3)
+        self.assertTrue(verify_outside_mask_preserved(orig, infilled, mask_png=mask_png, feather_px=3))
+
+        comp = apply_mask_composite(orig, gen, mask_png=mask_png, feather_px=3)
+        self.assertTrue(verify_outside_mask_preserved(orig, comp, mask_png=mask_png, feather_px=3))
+
+        tagged = embed_png_metadata(comp, {"project_id": "p1", "seed": 99})
+        self.assertEqual(read_png_metadata(tagged), {"project_id": "p1", "seed": 99})
 
     def test_gpu_worker_http_real_health_and_honest_503_when_no_runtime(self) -> None:
         server = GPUWorkerHTTPServer(("127.0.0.1", 0))

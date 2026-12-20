@@ -23,6 +23,11 @@ import uuid
 
 from PIL import Image
 
+from backend.image_ops import (
+    embed_png_metadata,
+    verify_outside_mask_preserved as _verify_mask_ops,
+)
+
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 
@@ -38,30 +43,18 @@ def sha256_bytes(data: bytes) -> str:
 def verify_outside_mask_preserved(
     original_png: bytes,
     edited_png: bytes,
-    mask_box: Tuple[int, int, int, int],
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
     feather_px: int = 0,
+    mask_png: Optional[bytes] = None,
 ) -> bool:
-    """Return True iff every RGBA pixel strictly outside mask_box + feather_px is identical."""
-    im_a = Image.open(io.BytesIO(original_png)).convert("RGBA")
-    im_b = Image.open(io.BytesIO(edited_png)).convert("RGBA")
-    if im_a.size != im_b.size:
-        return False
-    w, h = im_a.size
-    x0, y0, x1, y1 = mask_box
-    ex0 = max(0, x0 - feather_px)
-    ey0 = max(0, y0 - feather_px)
-    ex1 = min(w, x1 + feather_px)
-    ey1 = min(h, y1 + feather_px)
-    px_a = im_a.load()
-    px_b = im_b.load()
-    for y in range(h):
-        in_y = ey0 <= y < ey1
-        for x in range(w):
-            if in_y and ex0 <= x < ex1:
-                continue
-            if px_a[x, y] != px_b[x, y]:
-                return False
-    return True
+    """Return True iff every RGBA pixel strictly outside mask + feather_px is identical."""
+    return _verify_mask_ops(
+        original_png,
+        edited_png,
+        mask_box=mask_box,
+        mask_png=mask_png,
+        feather_px=feather_px,
+    )
 
 
 @dataclass(frozen=True)
@@ -484,16 +477,34 @@ class AssetLoomStore:
             raise ValueError(f"Refusing to export non-approved asset {asset_id} (status={asset['status']})")
         raw = self.read_blob_verified(asset["file_hash"])
         im = Image.open(io.BytesIO(raw)).convert("RGBA")
-        buf = io.BytesIO()
-        im.save(buf, format="PNG")
-        rgba_bytes = buf.getvalue()
-        png_sha = sha256_bytes(rgba_bytes)
-
         export_id = f"exp_{asset['project_id']}_{uuid.uuid4().hex[:8]}"
         out_dir = self.exports_dir / export_id
         out_dir.mkdir(parents=True, exist_ok=False)
         png_path = out_dir / f"{asset['asset_id']}.png"
         manifest_path = out_dir / f"{asset['asset_id']}.manifest.json"
+
+        provenance = {
+            "prompt_raw": asset["prompt_raw"],
+            "prompt_sent": asset["prompt_sent"],
+            "seed": asset["seed"],
+            "provider": asset["provider"],
+            "model": asset["model"],
+            "parent_version_id": asset["parent_version_id"],
+        }
+        embedded_png = embed_png_metadata(
+            raw,
+            {
+                "export_id": export_id,
+                "project_id": asset["project_id"],
+                "asset_id": asset["asset_id"],
+                "master_rev": asset["master_rev"],
+                "master_sha256": asset["master_sha256"],
+                "pivot": {"x": pivot[0], "y": pivot[1]},
+                "provenance": provenance,
+            },
+        )
+        rgba_bytes = embedded_png
+        png_sha = sha256_bytes(rgba_bytes)
 
         manifest: Dict[str, Any] = {
             "schema": "assetloom-export-v1",
@@ -510,14 +521,7 @@ class AssetLoomStore:
             "pivot": {"x": pivot[0], "y": pivot[1]},
             "file": png_path.name,
             "file_hash": png_sha,
-            "provenance": {
-                "prompt_raw": asset["prompt_raw"],
-                "prompt_sent": asset["prompt_sent"],
-                "seed": asset["seed"],
-                "provider": asset["provider"],
-                "model": asset["model"],
-                "parent_version_id": asset["parent_version_id"],
-            },
+            "provenance": provenance,
             "exported_at": utc_now(),
         }
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

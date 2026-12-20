@@ -31,6 +31,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from backend.image_ops import (  # noqa: E402
+    build_mask,
+    composite_with_mask,
+    infill_masked_region,
+)
 from prototype.hardware_advisor import (  # noqa: E402
     HardwareProfile,
     SUPPORTED_STYLES,
@@ -80,43 +85,18 @@ def check_ai_runtime() -> Dict[str, Any]:
 def apply_mask_composite(
     original_png: bytes,
     generated_png: bytes,
-    mask_box: Tuple[int, int, int, int],
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
     feather_px: int = 0,
+    mask_png: Optional[bytes] = None,
 ) -> bytes:
-    """Composite generated pixels strictly inside mask_box + feather_px.
-
-    Guarantees 100% pixel-exact preservation of RGBA values outside mask_box + feather_px.
-    """
-    orig = Image.open(io.BytesIO(original_png)).convert("RGBA")
-    gen = Image.open(io.BytesIO(generated_png)).convert("RGBA")
-    if gen.size != orig.size:
-        gen = gen.resize(orig.size, Image.Resampling.LANCZOS)
-
-    w, h = orig.size
-    x0, y0, x1, y1 = mask_box
-    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
-        raise ValueError(f"mask_box {mask_box} out of bounds for {(w, h)}")
-    if feather_px < 0:
-        raise ValueError("feather_px must be >= 0")
-
-    mask = Image.new("L", (w, h), 0)
-    draw = ImageDraw.Draw(mask)
-    draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=255)
-    if feather_px > 0:
-        mask = mask.filter(ImageFilter.GaussianBlur(radius=feather_px / 2.0))
-        # Clamp strictly zero outside [x0 - feather_px, x1 + feather_px) x [y0 - feather_px, y1 + feather_px)
-        ex0 = max(0, x0 - feather_px)
-        ey0 = max(0, y0 - feather_px)
-        ex1 = min(w, x1 + feather_px)
-        ey1 = min(h, y1 + feather_px)
-        hard = Image.new("L", (w, h), 0)
-        hard.paste(mask.crop((ex0, ey0, ex1, ey1)), (ex0, ey0))
-        mask = hard
-
-    composited = Image.composite(gen, orig, mask)
-    out = io.BytesIO()
-    composited.save(out, format="PNG")
-    return out.getvalue()
+    """Composite generated pixels strictly inside mask + feather_px."""
+    return composite_with_mask(
+        original_png,
+        generated_png,
+        mask_box=mask_box,
+        mask_png=mask_png,
+        feather_px=feather_px,
+    )
 
 
 class DiffusersEngine:
@@ -272,8 +252,9 @@ class DiffusersEngine:
         self,
         *,
         original_png: bytes,
-        mask_box: Tuple[int, int, int, int],
-        feather_px: int,
+        mask_box: Optional[Tuple[int, int, int, int]] = None,
+        mask_png: Optional[bytes] = None,
+        feather_px: int = 0,
         prompt: str,
         negative_prompt: str = "",
         style: str = "cel_shading",
@@ -282,14 +263,15 @@ class DiffusersEngine:
         steps: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            orig = Image.open(io.BytesIO(original_png)).convert("RGB")
+            seeded_png = infill_masked_region(
+                original_png, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+            )
+            orig = Image.open(io.BytesIO(seeded_png)).convert("RGB")
             plan = self.resolve_plan(style, model_id=model_id, width=orig.width, height=orig.height, steps=steps)
             pipe, load_s = self._load_pipeline("inpaint", plan)
             import torch  # type: ignore
 
-            mask = Image.new("L", orig.size, 0)
-            x0, y0, x1, y1 = mask_box
-            ImageDraw.Draw(mask).rectangle((x0, y0, x1 - 1, y1 - 1), fill=255)
+            mask, _ = build_mask(orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px)
             gen = torch.Generator(device="cpu").manual_seed(int(seed))
             t0 = time.perf_counter()
             with torch.inference_mode():
@@ -304,7 +286,13 @@ class DiffusersEngine:
             gen_s = round(time.perf_counter() - t0, 2)
             raw_buf = io.BytesIO()
             edited.save(raw_buf, format="PNG")
-            final_png = apply_mask_composite(original_png, raw_buf.getvalue(), mask_box, feather_px)
+            final_png = apply_mask_composite(
+                original_png,
+                raw_buf.getvalue(),
+                mask_box=mask_box,
+                feather_px=feather_px,
+                mask_png=mask_png,
+            )
             return {
                 "provider": f"diffusers_{plan['backend']}",
                 "model": plan["model_id"],
@@ -410,11 +398,19 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                 if not isinstance(raw_b64, str) or not raw_b64:
                     raise ValueError("image_b64 is required")
                 mask_raw = body.get("mask_box")
-                if not isinstance(mask_raw, list) or len(mask_raw) != 4:
-                    raise ValueError("mask_box must be [x0, y0, x1, y1]")
+                mask_b64 = body.get("mask_b64")
+                box: Optional[Tuple[int, int, int, int]] = None
+                mask_png: Optional[bytes] = None
+                if isinstance(mask_b64, str) and mask_b64:
+                    mask_png = base64.b64decode(mask_b64)
+                elif isinstance(mask_raw, list) and len(mask_raw) == 4:
+                    box = (int(mask_raw[0]), int(mask_raw[1]), int(mask_raw[2]), int(mask_raw[3]))
+                else:
+                    raise ValueError("Either mask_box [x0,y0,x1,y1] or mask_b64 is required")
                 res = self.server.engine.generate_inpaint(
                     original_png=base64.b64decode(raw_b64),
-                    mask_box=(int(mask_raw[0]), int(mask_raw[1]), int(mask_raw[2]), int(mask_raw[3])),
+                    mask_box=box,
+                    mask_png=mask_png,
                     feather_px=int(body.get("feather_px", 0)),
                     prompt=prompt,
                     negative_prompt=str(body.get("negative_prompt", "")),

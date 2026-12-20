@@ -1,0 +1,207 @@
+"""Pure image-processing utilities for AssetLoom (masking, infill, PNG provenance).
+
+Inspired by InvokeAI Level-B design principles (clean-room implementation using
+Pillow + NumPy; no upstream code copied):
+- Supports both rectangular mask_box and freehand alpha/grayscale mask_png.
+- Strict boundary clamping: every RGBA pixel outside (mask + feather_px) is
+  guaranteed 100% bit-identical to the original image.
+- Pre-inpaint infill to seed masked regions with smooth boundary colors.
+- PNG tEXt chunk provenance embedding and extraction.
+"""
+from __future__ import annotations
+
+import io
+import json
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, PngImagePlugin
+
+
+PROVENANCE_PNG_KEY = "assetloom_provenance"
+
+
+def _binary_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Fast box/square dilation by `radius` pixels using NumPy (no SciPy required)."""
+    if radius <= 0:
+        return mask.copy()
+    out = mask.copy()
+    # Horizontal pass
+    h_out = np.zeros_like(out)
+    for dx in range(-radius, radius + 1):
+        if dx < 0:
+            h_out[:, :dx] |= out[:, -dx:]
+        elif dx > 0:
+            h_out[:, dx:] |= out[:, :-dx]
+        else:
+            h_out |= out
+    # Vertical pass
+    v_out = np.zeros_like(h_out)
+    for dy in range(-radius, radius + 1):
+        if dy < 0:
+            v_out[:dy, :] |= h_out[-dy:, :]
+        elif dy > 0:
+            v_out[dy:, :] |= h_out[:-dy, :]
+        else:
+            v_out |= h_out
+    return v_out
+
+
+def build_mask(
+    size: Tuple[int, int],
+    *,
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    mask_png: Optional[bytes] = None,
+    feather_px: int = 0,
+) -> Tuple[Image.Image, np.ndarray]:
+    """Build a feathered L-mode mask and its strict boolean support region.
+
+    Every pixel where `support` is False is guaranteed to have mask value == 0.
+    """
+    w, h = size
+    if feather_px < 0:
+        raise ValueError("feather_px must be >= 0")
+    if mask_box is None and mask_png is None:
+        raise ValueError("Either mask_box or mask_png is required")
+
+    base = Image.new("L", (w, h), 0)
+    if mask_png is not None:
+        raw_mask = Image.open(io.BytesIO(mask_png))
+        if raw_mask.mode == "RGBA":
+            # Use alpha channel if it has variation, else luminance
+            alpha = raw_mask.getchannel("A")
+            arr_a = np.asarray(alpha)
+            if arr_a.min() < 255 and arr_a.max() > 0:
+                base = alpha
+            else:
+                base = raw_mask.convert("L")
+        else:
+            base = raw_mask.convert("L")
+        if base.size != (w, h):
+            base = base.resize((w, h), Image.Resampling.NEAREST)
+    elif mask_box is not None:
+        x0, y0, x1, y1 = mask_box
+        if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+            raise ValueError(f"mask_box {mask_box} out of bounds for {(w, h)}")
+        ImageDraw.Draw(base).rectangle((x0, y0, x1 - 1, y1 - 1), fill=255)
+
+    base_arr = np.asarray(base, dtype=np.uint8)
+    raw_support = base_arr > 0
+    if not raw_support.any():
+        raise ValueError("Mask is empty")
+
+    support = _binary_dilate(raw_support, feather_px)
+    if feather_px > 0:
+        soft = base.filter(ImageFilter.GaussianBlur(radius=max(0.5, feather_px / 2.0)))
+        soft_arr = np.asarray(soft, dtype=np.uint8).copy()
+        soft_arr[~support] = 0
+        # Preserve full opacity inside core when not near edge
+        soft = Image.fromarray(soft_arr, mode="L")
+    else:
+        soft = base
+
+    return soft, support
+
+
+def infill_masked_region(
+    original_png: bytes,
+    *,
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    mask_png: Optional[bytes] = None,
+    feather_px: int = 0,
+    blur_radius: float = 16.0,
+) -> bytes:
+    """Fill the masked area with smooth context colors before diffusion inpainting.
+
+    Pixels strictly outside the mask remain identical to the original image.
+    """
+    orig = Image.open(io.BytesIO(original_png)).convert("RGBA")
+    soft_mask, _ = build_mask(
+        orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+    )
+    arr = np.asarray(orig, dtype=np.uint8).copy()
+    mask_arr = np.asarray(soft_mask, dtype=np.uint8) > 0
+    outside = ~mask_arr
+    if outside.any():
+        mean_rgba = np.round(arr[outside].mean(axis=0)).astype(np.uint8)
+        arr[mask_arr] = mean_rgba
+    seeded = Image.fromarray(arr, mode="RGBA").filter(
+        ImageFilter.GaussianBlur(radius=max(1.0, blur_radius))
+    )
+    out_im = Image.composite(seeded, orig, soft_mask)
+    buf = io.BytesIO()
+    out_im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def composite_with_mask(
+    original_png: bytes,
+    generated_png: bytes,
+    *,
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    mask_png: Optional[bytes] = None,
+    feather_px: int = 0,
+) -> bytes:
+    """Composite generated pixels strictly within mask + feather_px."""
+    orig = Image.open(io.BytesIO(original_png)).convert("RGBA")
+    gen = Image.open(io.BytesIO(generated_png)).convert("RGBA")
+    if gen.size != orig.size:
+        gen = gen.resize(orig.size, Image.Resampling.LANCZOS)
+
+    soft_mask, support = build_mask(
+        orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+    )
+    comp = Image.composite(gen, orig, soft_mask)
+    # Guarantee bit-exact preservation outside support
+    orig_arr = np.asarray(orig, dtype=np.uint8)
+    comp_arr = np.asarray(comp, dtype=np.uint8).copy()
+    comp_arr[~support] = orig_arr[~support]
+    final_im = Image.fromarray(comp_arr, mode="RGBA")
+    buf = io.BytesIO()
+    final_im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def verify_outside_mask_preserved(
+    original_png: bytes,
+    edited_png: bytes,
+    *,
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    mask_png: Optional[bytes] = None,
+    feather_px: int = 0,
+) -> bool:
+    """Return True iff every RGBA pixel strictly outside mask + feather_px is identical."""
+    orig = Image.open(io.BytesIO(original_png)).convert("RGBA")
+    edited = Image.open(io.BytesIO(edited_png)).convert("RGBA")
+    if orig.size != edited.size:
+        return False
+    _, support = build_mask(
+        orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+    )
+    orig_arr = np.asarray(orig, dtype=np.uint8)
+    edit_arr = np.asarray(edited, dtype=np.uint8)
+    outside = ~support
+    return bool(np.array_equal(orig_arr[outside], edit_arr[outside]))
+
+
+def embed_png_metadata(png_bytes: bytes, metadata: Dict[str, Any]) -> bytes:
+    """Embed JSON provenance into PNG tEXt chunk without altering RGBA pixels."""
+    im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_text(PROVENANCE_PNG_KEY, json.dumps(metadata, ensure_ascii=False, sort_keys=True))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", pnginfo=pnginfo)
+    return buf.getvalue()
+
+
+def read_png_metadata(png_bytes: bytes) -> Optional[Dict[str, Any]]:
+    """Extract embedded AssetLoom provenance JSON from PNG tEXt chunk if present."""
+    im = Image.open(io.BytesIO(png_bytes))
+    raw = im.info.get(PROVENANCE_PNG_KEY)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None

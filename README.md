@@ -57,3 +57,8 @@ Dùng thư mục kết quả mới cho từng lần chạy; lần đầu tải t
   ```bash
   /Users/long/Desktop/CharacterStudio/.venv/bin/python -m backend.app --host 127.0.0.1 --port 18780 --gpu-worker-url http://127.0.0.1:18770
   ```
+- **Frontend Phase 1 (React + TypeScript + Vite + Tailwind + Konva)**:
+  ```bash
+  cd frontend && npm install && npm run dev
+  ```
+  Mở `http://127.0.0.1:5173` (Vite tự proxy `/api` về Backend FastAPI tại `127.0.0.1:18780`).

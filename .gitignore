@@ -13,4 +13,5 @@ gpu-draft-preview/
 courier-pose-pilot-*/
 exports/
 .DS_Store
+frontend/dist/
 

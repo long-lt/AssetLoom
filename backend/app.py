@@ -109,6 +109,7 @@ class JobCreateRequest(BaseModel):
     steps: Optional[int] = None
     source_asset_id: Optional[str] = None
     mask_box: Optional[List[int]] = None
+    mask_b64: Optional[str] = None
     feather_px: int = Field(default=0, ge=0)
 
 
@@ -206,23 +207,31 @@ def create_app(
                     model=str(res["model"]),
                 )
             else:
-                if not req.source_asset_id or not req.mask_box or len(req.mask_box) != 4:
-                    raise ValueError("inpaint job requires source_asset_id and 4-element mask_box")
+                has_box = bool(req.mask_box and len(req.mask_box) == 4)
+                has_b64 = bool(req.mask_b64)
+                if not req.source_asset_id or not (has_box or has_b64):
+                    raise ValueError("inpaint job requires source_asset_id and mask_box or mask_b64")
                 src = store.get_asset(req.source_asset_id)
                 if src["project_id"] != project["project_id"]:
                     raise ValueError("source_asset_id does not belong to project")
                 orig_png = store.read_blob_verified(src["file_hash"])
-                box: Tuple[int, int, int, int] = (
-                    int(req.mask_box[0]),
-                    int(req.mask_box[1]),
-                    int(req.mask_box[2]),
-                    int(req.mask_box[3]),
+                box: Optional[Tuple[int, int, int, int]] = (
+                    (
+                        int(req.mask_box[0]),
+                        int(req.mask_box[1]),
+                        int(req.mask_box[2]),
+                        int(req.mask_box[3]),
+                    )
+                    if has_box and req.mask_box is not None
+                    else None
                 )
+                mask_png = base64.b64decode(req.mask_b64) if req.mask_b64 else None
                 res = _call_worker_json(
                     f"{worker_url}/generate/inpaint",
                     {
                         "image_b64": base64.b64encode(orig_png).decode("ascii"),
-                        "mask_box": list(box),
+                        "mask_box": list(box) if box is not None else None,
+                        "mask_b64": req.mask_b64,
                         "feather_px": req.feather_px,
                         "prompt": prompt_sent,
                         "negative_prompt": req.negative_prompt,
@@ -233,8 +242,10 @@ def create_app(
                     },
                 )
                 edited_png = base64.b64decode(res["image_b64"])
-                if not verify_outside_mask_preserved(orig_png, edited_png, box, req.feather_px):
-                    raise RuntimeError("Worker inpaint output modified pixels outside mask_box + feather_px")
+                if not verify_outside_mask_preserved(
+                    orig_png, edited_png, mask_box=box, feather_px=req.feather_px, mask_png=mask_png
+                ):
+                    raise RuntimeError("Worker inpaint output modified pixels outside mask + feather_px")
                 asset = store.create_asset_version(
                     project_id=project["project_id"],
                     kind="edit",
