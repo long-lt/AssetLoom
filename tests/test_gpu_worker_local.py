@@ -167,6 +167,29 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
                 p_res = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(p_res["action"], "attack")
             self.assertEqual(p_res["model"], "sd_xl_base_1.0.safetensors")
+
+            # Full G0 D4 runner end-to-end against local worker
+            from pathlib import Path
+            import tempfile
+            from workers.benchmark_d4_pilot import run_d4_benchmark
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                report = run_d4_benchmark(
+                    worker_url=f"http://127.0.0.1:{w_port}",
+                    out_dir=out_dir,
+                    target_cell_px=64,
+                    model_id="sd_xl_base_1.0.safetensors",
+                )
+                self.assertTrue(report["all_styles_succeeded"])
+                self.assertEqual(len(report["cases"]), 3)
+                for case in report["cases"]:
+                    self.assertEqual(case["status"], "succeeded")
+                    self.assertTrue(case["outside_mask_preserved"])
+                    self.assertEqual(case["outside_mask_rgb_diff"], 0.0)
+                    self.assertTrue((out_dir / case["preview_256px"]).is_file())
+                    self.assertTrue((out_dir / case["inpaint_preview_256px"]).is_file())
+                    self.assertTrue((out_dir / case["pose_preview_256px"]).is_file())
         finally:
             worker.shutdown()
             worker.server_close()
