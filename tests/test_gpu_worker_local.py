@@ -293,14 +293,86 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
                 self.assertEqual(rep_p["g0_gate_verdict"], "PENDING_HUMAN_REVIEW")
                 self.assertFalse(rep_p["g0_gate_passed"])
 
-                # With human review rejecting one style -> exit 2 (FAIL)
+                # Extract exact preview bindings produced by this run
+                bindings = {c["style"]: c["review_binding"] for c in rep_p["cases"]}
+                for st, b in bindings.items():
+                    self.assertEqual(b["target_cell_px"], 64)
+                    self.assertEqual(len(b["master_preview_sha256"]), 64)
+                    self.assertEqual(len(b["inpaint_preview_sha256"]), 64)
+                    self.assertEqual(len(b["pose_preview_sha256"]), 64)
+
+                # Unbound / missing-digest approval MUST be downgraded to pending (exit 3), NEVER exit 0
+                unbound_file = base / "unbound_approve.json"
+                unbound_file.write_text(
+                    json.dumps(
+                        {
+                            "cel_shading": {"verdict": "approved", "reviewer": "lead"},
+                            "painterly": {"verdict": "approved", "reviewer": "lead"},
+                            "chibi": {"verdict": "approved", "reviewer": "lead"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rc_unbound = g0_main(
+                    [
+                        "--worker-url",
+                        f"http://127.0.0.1:{w_port}",
+                        "--out-dir",
+                        str(base / "unbound"),
+                        "--cell-px",
+                        "64",
+                        "--review-file",
+                        str(unbound_file),
+                    ]
+                )
+                self.assertEqual(rc_unbound, 3)
+                rep_u = json.loads((base / "unbound" / "g0_d4_report.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep_u["g0_gate_verdict"], "PENDING_HUMAN_REVIEW")
+                self.assertTrue(all(c["human_review"]["stale"] for c in rep_u["cases"]))
+                self.assertTrue(all(c["human_review"]["verdict"] == "pending" for c in rep_u["cases"]))
+
+                # Wrong target_cell_px or wrong digest on one style -> downgraded to pending (exit 3)
+                wrong_size_file = base / "wrong_size.json"
+                wrong_size_file.write_text(
+                    json.dumps(
+                        {
+                            "cel_shading": {"verdict": "approved", "reviewer": "lead", **bindings["cel_shading"], "target_cell_px": 256},
+                            "painterly": {"verdict": "approved", "reviewer": "lead", **bindings["painterly"], "pose_preview_sha256": "0" * 64},
+                            "chibi": {"verdict": "approved", "reviewer": "lead", **bindings["chibi"]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rc_wrong = g0_main(
+                    [
+                        "--worker-url",
+                        f"http://127.0.0.1:{w_port}",
+                        "--out-dir",
+                        str(base / "wrong_bind"),
+                        "--cell-px",
+                        "64",
+                        "--review-file",
+                        str(wrong_size_file),
+                    ]
+                )
+                self.assertEqual(rc_wrong, 3)
+                rep_w = json.loads((base / "wrong_bind" / "g0_d4_report.json").read_text(encoding="utf-8"))
+                by_style = {c["style"]: c["human_review"] for c in rep_w["cases"]}
+                self.assertEqual(by_style["cel_shading"]["verdict"], "pending")
+                self.assertTrue(by_style["cel_shading"]["stale"])
+                self.assertEqual(by_style["painterly"]["verdict"], "pending")
+                self.assertTrue(by_style["painterly"]["stale"])
+                self.assertEqual(by_style["chibi"]["verdict"], "approved")
+                self.assertTrue(by_style["chibi"]["bound"])
+
+                # Bound human review rejecting one style -> exit 2 (FAIL)
                 rej_file = base / "reject.json"
                 rej_file.write_text(
                     json.dumps(
                         {
-                            "cel_shading": {"verdict": "approved", "reviewer": "lead"},
-                            "painterly": {"verdict": "rejected", "reviewer": "lead", "notes": "sword blur"},
-                            "chibi": {"verdict": "approved", "reviewer": "lead"},
+                            "cel_shading": {"verdict": "approved", "reviewer": "lead", **bindings["cel_shading"]},
+                            "painterly": {"verdict": "rejected", "reviewer": "lead", "notes": "sword blur", **bindings["painterly"]},
+                            "chibi": {"verdict": "approved", "reviewer": "lead", **bindings["chibi"]},
                         }
                     ),
                     encoding="utf-8",
@@ -319,14 +391,14 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
                 )
                 self.assertEqual(rc_rej, 2)
 
-                # With human review approving all 3 styles -> exit 0 (PASS)
+                # Bound human review approving all 3 styles with exact digests & size -> exit 0 (PASS)
                 app_file = base / "approve.json"
                 app_file.write_text(
                     json.dumps(
                         {
-                            "cel_shading": {"verdict": "approved", "reviewer": "lead"},
-                            "painterly": {"verdict": "approved", "reviewer": "lead"},
-                            "chibi": {"verdict": "approved", "reviewer": "lead"},
+                            "cel_shading": {"verdict": "approved", "reviewer": "lead", **bindings["cel_shading"]},
+                            "painterly": {"verdict": "approved", "reviewer": "lead", **bindings["painterly"]},
+                            "chibi": {"verdict": "approved", "reviewer": "lead", **bindings["chibi"]},
                         }
                     ),
                     encoding="utf-8",
@@ -347,6 +419,7 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
                 rep_ok = json.loads((base / "approved" / "g0_d4_report.json").read_text(encoding="utf-8"))
                 self.assertEqual(rep_ok["g0_gate_verdict"], "PASS")
                 self.assertTrue(rep_ok["g0_gate_passed"])
+                self.assertTrue(all(c["human_review"]["bound"] for c in rep_ok["cases"]))
         finally:
             worker.shutdown()
             worker.server_close()

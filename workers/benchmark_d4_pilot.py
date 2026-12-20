@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -89,35 +90,86 @@ def _http_json(url: str, payload: Optional[Dict[str, Any]] = None, timeout: floa
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _save_thumbnail(png_bytes: bytes, path: Path, target_cell_px: int) -> None:
+def _save_thumbnail(png_bytes: bytes, path: Path, target_cell_px: int) -> str:
     im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     im.thumbnail((target_cell_px, target_cell_px), Image.Resampling.LANCZOS)
-    im.save(path, format="PNG")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    thumb_bytes = buf.getvalue()
+    path.write_bytes(thumb_bytes)
+    return hashlib.sha256(thumb_bytes).hexdigest()
 
 
 def _parse_human_review(
     style: str,
     review_verdicts: Optional[Dict[str, Any]],
+    expected_binding: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     raw = (review_verdicts or {}).get(style)
     if isinstance(raw, str):
         verdict = raw.strip().lower()
         reviewer = None
         notes = ""
+        provided: Dict[str, Any] = {}
     elif isinstance(raw, dict):
         verdict = str(raw.get("verdict", "pending")).strip().lower()
         reviewer = raw.get("reviewer")
         notes = str(raw.get("notes", ""))
+        provided = raw
     else:
         verdict = "pending"
         reviewer = None
         notes = "Chờ duyệt bằng mắt ở kích thước đích 256px theo SPEC_V3 §4."
+        provided = {}
     if verdict not in VALID_HUMAN_VERDICTS:
         raise ValueError(f"Invalid human review verdict for {style}: {verdict!r}")
+
+    if verdict == "pending":
+        return {
+            "verdict": "pending",
+            "reviewer": reviewer,
+            "notes": notes,
+            "bound": False,
+            "stale": False,
+            "binding": expected_binding,
+        }
+
+    # Fail-closed binding: non-pending verdict MUST match exact preview digests & target_cell_px
+    mismatches: List[str] = []
+    if not expected_binding:
+        mismatches.append("missing rendered preview binding")
+    else:
+        raw_size = provided.get("target_cell_px")
+        if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size != expected_binding["target_cell_px"]:
+            mismatches.append(
+                f"target_cell_px mismatch (review={raw_size!r}, actual={expected_binding['target_cell_px']!r})"
+            )
+        for key in ("master_preview_sha256", "inpaint_preview_sha256", "pose_preview_sha256"):
+            got = provided.get(key)
+            got_norm = got.strip().lower() if isinstance(got, str) else None
+            exp = expected_binding[key]
+            if got_norm != exp:
+                mismatches.append(f"{key} mismatch")
+
+    if mismatches:
+        reason = "; ".join(mismatches)
+        return {
+            "verdict": "pending",
+            "original_verdict": verdict,
+            "reviewer": reviewer,
+            "notes": f"Duyệt mắt cũ/không khớp preview ({reason}); đặt lại về pending.",
+            "bound": False,
+            "stale": True,
+            "binding": expected_binding,
+        }
+
     return {
         "verdict": verdict,
         "reviewer": reviewer,
         "notes": notes,
+        "bound": True,
+        "stale": False,
+        "binding": expected_binding,
     }
 
 
@@ -206,7 +258,7 @@ def run_d4_benchmark(
 
     for case in D4_BENCHMARK_CASES:
         style = case["style"]
-        human = _parse_human_review(style, review_verdicts)
+        expected_binding: Optional[Dict[str, Any]] = None
         entry: Dict[str, Any] = {
             "style": style,
             "label": case["label"],
@@ -215,7 +267,8 @@ def run_d4_benchmark(
             "status": "pending",
             "auto_qa_verdict": "fail",
             "qa_failure_reasons": [],
-            "human_review": human,
+            "review_binding": None,
+            "human_review": _parse_human_review(style, None, None),
         }
         try:
             # 1. Concept Master
@@ -232,7 +285,7 @@ def run_d4_benchmark(
             full_path = out_dir / f"d4_{style}_full.png"
             thumb_path = out_dir / f"d4_{style}_{target_cell_px}px.png"
             full_path.write_bytes(png_bytes)
-            _save_thumbnail(png_bytes, thumb_path, target_cell_px)
+            master_thumb_sha = _save_thumbnail(png_bytes, thumb_path, target_cell_px)
 
             master_im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
             w, h = master_im.size
@@ -254,7 +307,7 @@ def run_d4_benchmark(
             inp_bytes = base64.b64decode(inp_res["image_b64"])
             inp_thumb = out_dir / f"d4_{style}_inpaint_{target_cell_px}px.png"
             (out_dir / f"d4_{style}_inpaint.png").write_bytes(inp_bytes)
-            _save_thumbnail(inp_bytes, inp_thumb, target_cell_px)
+            inpaint_thumb_sha = _save_thumbnail(inp_bytes, inp_thumb, target_cell_px)
             outside_ok = verify_outside_mask_preserved(
                 png_bytes, inp_bytes, mask_box=mask_box, feather_px=4
             )
@@ -278,7 +331,14 @@ def run_d4_benchmark(
             pose_bytes = base64.b64decode(pose_res["image_b64"])
             pose_thumb = out_dir / f"d4_{style}_pose_{target_cell_px}px.png"
             (out_dir / f"d4_{style}_pose.png").write_bytes(pose_bytes)
-            _save_thumbnail(pose_bytes, pose_thumb, target_cell_px)
+            pose_thumb_sha = _save_thumbnail(pose_bytes, pose_thumb, target_cell_px)
+
+            expected_binding = {
+                "target_cell_px": int(target_cell_px),
+                "master_preview_sha256": master_thumb_sha,
+                "inpaint_preview_sha256": inpaint_thumb_sha,
+                "pose_preview_sha256": pose_thumb_sha,
+            }
 
             # 4. CPU Cutout + Strict Auto-QA Verdict
             master_cut = cutout_solid_background(png_bytes, tolerance=42.0, despill_green=True)
@@ -332,6 +392,7 @@ def run_d4_benchmark(
                     "preview_256px": thumb_path.name,
                     "inpaint_preview_256px": inp_thumb.name,
                     "pose_preview_256px": pose_thumb.name,
+                    "review_binding": expected_binding,
                 }
             )
         except HTTPError as exc:
@@ -355,10 +416,15 @@ def run_d4_benchmark(
             entry["qa_failure_reasons"] = [str(exc.reason)]
             blockers.append(f"[{style}] Worker unreachable: {exc.reason}")
 
+        human = _parse_human_review(style, review_verdicts, expected_binding)
+        entry["human_review"] = human
         if human["verdict"] == "rejected":
             blockers.append(f"[{style}] Duyệt bằng mắt TỪ CHỐI: {human['notes'] or 'rejected'}")
         elif human["verdict"] == "pending":
-            blockers.append(f"[{style}] Chưa có xác nhận duyệt bằng mắt ở 256px (pending).")
+            if human.get("stale"):
+                blockers.append(f"[{style}] {human['notes']}")
+            else:
+                blockers.append(f"[{style}] Chưa có xác nhận duyệt bằng mắt ở {target_cell_px}px (pending).")
         results.append(entry)
 
     human_verdicts = [r["human_review"]["verdict"] for r in results]
