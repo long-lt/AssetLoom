@@ -46,3 +46,14 @@ Dùng thư mục kết quả mới cho từng lần chạy; lần đầu tải t
 ### Cổng cố định
 
 Ứng dụng mặc định dùng `http://127.0.0.1:18761/`. Nếu cổng bận, ứng dụng báo lỗi và không tự nhảy sang cổng khác. Cổng `0` chỉ dùng trong test nội bộ, không dùng cho lệnh chạy.
+
+
+## Khung Phase 1 MVP (FastAPI + SQLite WAL + GPU Worker HTTP)
+- **GPU Worker tự nhận cấu hình PC** (`workers/gpu_worker.py`, dùng `prototype.hardware_advisor`, không gắn cứng RTX 3060):
+  ```bash
+  python3 workers/gpu_worker.py --host 127.0.0.1 --port 18770
+  ```
+- **Backend FastAPI Phase 1** (`backend/app.py`, SQLite WAL + SHA-256 Blob Store + Job Queue + SSE `/api/events`):
+  ```bash
+  /Users/long/Desktop/CharacterStudio/.venv/bin/python -m backend.app --host 127.0.0.1 --port 18780 --gpu-worker-url http://127.0.0.1:18770
+  ```

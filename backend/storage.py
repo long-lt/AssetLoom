@@ -1,0 +1,560 @@
+"""Persistent SQLite (WAL) metadata store and SHA-256 content-addressed blob store.
+
+Follows docs/SPEC_V3.md:
+- Immutable AssetVersion records with full provenance.
+- Strict separation between draft and approved assets.
+- SHA-256 verification on blob read and before approval/export.
+- Never overwrites approved assets or previous export packages.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+
+from PIL import Image
+
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_outside_mask_preserved(
+    original_png: bytes,
+    edited_png: bytes,
+    mask_box: Tuple[int, int, int, int],
+    feather_px: int = 0,
+) -> bool:
+    """Return True iff every RGBA pixel strictly outside mask_box + feather_px is identical."""
+    im_a = Image.open(io.BytesIO(original_png)).convert("RGBA")
+    im_b = Image.open(io.BytesIO(edited_png)).convert("RGBA")
+    if im_a.size != im_b.size:
+        return False
+    w, h = im_a.size
+    x0, y0, x1, y1 = mask_box
+    ex0 = max(0, x0 - feather_px)
+    ey0 = max(0, y0 - feather_px)
+    ex1 = min(w, x1 + feather_px)
+    ey1 = min(h, y1 + feather_px)
+    px_a = im_a.load()
+    px_b = im_b.load()
+    for y in range(h):
+        in_y = ey0 <= y < ey1
+        for x in range(w):
+            if in_y and ex0 <= x < ex1:
+                continue
+            if px_a[x, y] != px_b[x, y]:
+                return False
+    return True
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    export_id: str
+    project_id: str
+    asset_id: str
+    png_path: Path
+    manifest_path: Path
+    png_sha256: str
+    manifest_sha256: str
+    manifest: Dict[str, Any]
+
+
+class AssetLoomStore:
+    """Thread-safe SQLite WAL + SHA-256 blob store for AssetLoom Phase 1."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = Path(data_dir)
+        self.blobs_dir = self.data_dir / "blobs"
+        self.exports_dir = self.data_dir / "exports"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.blobs_dir.mkdir(parents=True, exist_ok=True)
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "assetloom.sqlite3"
+        self._lock = threading.RLock()
+        self._init_db()
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    project_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    style_guide_id TEXT NOT NULL,
+                    style_guide_version TEXT NOT NULL,
+                    style_keywords TEXT NOT NULL,
+                    target_engine TEXT NOT NULL,
+                    cell_size INTEGER NOT NULL,
+                    fps INTEGER NOT NULL,
+                    expected_roster_size INTEGER NOT NULL,
+                    gpu_hour_budget REAL NOT NULL DEFAULT 0,
+                    review_hour_budget REAL NOT NULL DEFAULT 0,
+                    actions_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS asset_versions (
+                    asset_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    prompt_raw TEXT NOT NULL,
+                    prompt_sent TEXT NOT NULL,
+                    seed INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    master_rev INTEGER,
+                    master_sha256 TEXT,
+                    parent_version_id TEXT,
+                    reference_frame_id TEXT,
+                    action TEXT,
+                    mask_box_json TEXT,
+                    feather_px INTEGER NOT NULL DEFAULT 0,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    file_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    job_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    result_asset_id TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS exports (
+                    export_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    asset_id TEXT NOT NULL REFERENCES asset_versions(asset_id),
+                    png_path TEXT NOT NULL,
+                    manifest_path TEXT NOT NULL,
+                    png_sha256 TEXT NOT NULL,
+                    manifest_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def _blob_path(self, file_hash: str) -> Path:
+        return self.blobs_dir / file_hash[:2] / f"{file_hash}.png"
+
+    def write_blob(self, png_bytes: bytes) -> Tuple[str, int, int]:
+        im = Image.open(io.BytesIO(png_bytes))
+        im.verify()
+        im = Image.open(io.BytesIO(png_bytes))
+        width, height = im.size
+        digest = sha256_bytes(png_bytes)
+        path = self._blob_path(digest)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            tmp.write_bytes(png_bytes)
+            tmp.replace(path)
+        return digest, width, height
+
+    def read_blob_verified(self, file_hash: str) -> bytes:
+        path = self._blob_path(file_hash)
+        if not path.is_file():
+            raise FileNotFoundError(f"Blob missing for hash {file_hash}")
+        data = path.read_bytes()
+        if sha256_bytes(data) != file_hash:
+            raise ValueError(f"Blob integrity check failed for hash {file_hash}")
+        return data
+
+    # --- Projects ---
+
+    def create_project(
+        self,
+        *,
+        project_id: str,
+        name: str,
+        style_guide_id: str,
+        style_guide_version: str = "v1",
+        style_keywords: str = "",
+        target_engine: str = "Godot 4",
+        cell_size: int = 256,
+        fps: int = 12,
+        expected_roster_size: int = 10,
+        gpu_hour_budget: float = 10.0,
+        review_hour_budget: float = 5.0,
+        actions: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        if not SAFE_ID_RE.match(project_id):
+            raise ValueError(f"Invalid project_id: {project_id!r}")
+        if cell_size <= 0 or fps <= 0 or expected_roster_size <= 0:
+            raise ValueError("cell_size, fps, and expected_roster_size must be positive")
+        act_list = actions or ["idle", "attack", "skill", "hit", "victory", "death"]
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO projects (
+                    project_id, name, style_guide_id, style_guide_version,
+                    style_keywords, target_engine, cell_size, fps,
+                    expected_roster_size, gpu_hour_budget, review_hour_budget,
+                    actions_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    name,
+                    style_guide_id,
+                    style_guide_version,
+                    style_keywords,
+                    target_engine,
+                    cell_size,
+                    fps,
+                    expected_roster_size,
+                    gpu_hour_budget,
+                    review_hour_budget,
+                    json.dumps(act_list, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get_project(project_id)
+
+    def _row_to_project(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["actions"] = json.loads(d.pop("actions_json"))
+        return d
+
+    def get_project(self, project_id: str) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown project_id: {project_id}")
+        return self._row_to_project(row)
+
+    def list_projects(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
+        return [self._row_to_project(r) for r in rows]
+
+    # --- Assets ---
+
+    def _row_to_asset(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        mask_raw = d.pop("mask_box_json")
+        d["mask_box"] = json.loads(mask_raw) if mask_raw else None
+        return d
+
+    def create_asset_version(
+        self,
+        *,
+        project_id: str,
+        kind: str,
+        png_bytes: bytes,
+        prompt_raw: str,
+        prompt_sent: str,
+        seed: int,
+        provider: str,
+        model: str,
+        parent_version_id: Optional[str] = None,
+        reference_frame_id: Optional[str] = None,
+        action: Optional[str] = None,
+        mask_box: Optional[Tuple[int, int, int, int]] = None,
+        feather_px: int = 0,
+        master_rev: Optional[int] = None,
+        master_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if kind not in {"concept", "character_master", "edit", "pose"}:
+            raise ValueError(f"Invalid asset kind: {kind!r}")
+        self.get_project(project_id)
+        file_hash, width, height = self.write_blob(png_bytes)
+        asset_id = f"ast_{uuid.uuid4().hex[:12]}"
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO asset_versions (
+                    asset_id, project_id, kind, status, prompt_raw, prompt_sent,
+                    seed, provider, model, master_rev, master_sha256,
+                    parent_version_id, reference_frame_id, action, mask_box_json,
+                    feather_px, width, height, file_hash, created_at
+                ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    asset_id,
+                    project_id,
+                    kind,
+                    prompt_raw,
+                    prompt_sent,
+                    seed,
+                    provider,
+                    model,
+                    master_rev,
+                    master_sha256,
+                    parent_version_id,
+                    reference_frame_id,
+                    action,
+                    json.dumps(list(mask_box)) if mask_box is not None else None,
+                    feather_px,
+                    width,
+                    height,
+                    file_hash,
+                    now,
+                ),
+            )
+        return self.get_asset(asset_id)
+
+    def get_asset(self, asset_id: str) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM asset_versions WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown asset_id: {asset_id}")
+        return self._row_to_asset(row)
+
+    def list_assets(self, project_id: str) -> List[Dict[str, Any]]:
+        self.get_project(project_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM asset_versions WHERE project_id = ? ORDER BY created_at ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_asset(r) for r in rows]
+
+    def approve_asset(self, asset_id: str) -> Dict[str, Any]:
+        """Create an immutable approved AssetVersion referencing the verified blob."""
+        src = self.get_asset(asset_id)
+        if src["status"] == "approved":
+            return src
+        # Verify blob integrity before locking as approved
+        self.read_blob_verified(src["file_hash"])
+        new_id = f"ast_{uuid.uuid4().hex[:12]}"
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            master_rev = src["master_rev"]
+            master_sha256 = src["master_sha256"]
+            new_kind = src["kind"]
+            if src["kind"] in {"concept", "character_master", "edit"}:
+                new_kind = "character_master"
+                row = conn.execute(
+                    """
+                    SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                    FROM asset_versions
+                    WHERE project_id = ? AND status = 'approved' AND kind = 'character_master'
+                    """,
+                    (src["project_id"],),
+                ).fetchone()
+                master_rev = int(row["max_rev"]) + 1
+                master_sha256 = src["file_hash"]
+            conn.execute(
+                """
+                INSERT INTO asset_versions (
+                    asset_id, project_id, kind, status, prompt_raw, prompt_sent,
+                    seed, provider, model, master_rev, master_sha256,
+                    parent_version_id, reference_frame_id, action, mask_box_json,
+                    feather_px, width, height, file_hash, created_at
+                ) VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    src["project_id"],
+                    new_kind,
+                    src["prompt_raw"],
+                    src["prompt_sent"],
+                    src["seed"],
+                    src["provider"],
+                    src["model"],
+                    master_rev,
+                    master_sha256,
+                    src["asset_id"],
+                    src["reference_frame_id"],
+                    src["action"],
+                    json.dumps(src["mask_box"]) if src["mask_box"] is not None else None,
+                    src["feather_px"],
+                    src["width"],
+                    src["height"],
+                    src["file_hash"],
+                    now,
+                ),
+            )
+        return self.get_asset(new_id)
+
+    # --- Jobs ---
+
+    def _row_to_job(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["payload"] = json.loads(d.pop("payload_json"))
+        return d
+
+    def create_job(self, project_id: str, job_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.get_project(project_id)
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, project_id, job_type, status, payload_json,
+                    result_asset_id, error_message, created_at, updated_at
+                ) VALUES (?, ?, ?, 'queued', ?, NULL, NULL, ?, ?)
+                """,
+                (job_id, project_id, job_type, json.dumps(payload, ensure_ascii=False), now, now),
+            )
+        return self.get_job(job_id)
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        result_asset_id: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, result_asset_id = COALESCE(?, result_asset_id),
+                    error_message = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (status, result_asset_id, error_message, now, job_id),
+            )
+        return self.get_job(job_id)
+
+    def get_job(self, job_id: str) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        return self._row_to_job(row)
+
+    def list_jobs(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if project_id:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC",
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    # --- Exports ---
+
+    def export_approved_asset(
+        self,
+        asset_id: str,
+        pivot: Tuple[float, float] = (0.5, 0.9375),
+    ) -> ExportResult:
+        asset = self.get_asset(asset_id)
+        if asset["status"] != "approved":
+            raise ValueError(f"Refusing to export non-approved asset {asset_id} (status={asset['status']})")
+        raw = self.read_blob_verified(asset["file_hash"])
+        im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        rgba_bytes = buf.getvalue()
+        png_sha = sha256_bytes(rgba_bytes)
+
+        export_id = f"exp_{asset['project_id']}_{uuid.uuid4().hex[:8]}"
+        out_dir = self.exports_dir / export_id
+        out_dir.mkdir(parents=True, exist_ok=False)
+        png_path = out_dir / f"{asset['asset_id']}.png"
+        manifest_path = out_dir / f"{asset['asset_id']}.manifest.json"
+
+        manifest: Dict[str, Any] = {
+            "schema": "assetloom-export-v1",
+            "export_id": export_id,
+            "project_id": asset["project_id"],
+            "asset_id": asset["asset_id"],
+            "kind": asset["kind"],
+            "status": asset["status"],
+            "master_rev": asset["master_rev"],
+            "master_sha256": asset["master_sha256"],
+            "width": im.width,
+            "height": im.height,
+            "mode": "RGBA",
+            "pivot": {"x": pivot[0], "y": pivot[1]},
+            "file": png_path.name,
+            "file_hash": png_sha,
+            "provenance": {
+                "prompt_raw": asset["prompt_raw"],
+                "prompt_sent": asset["prompt_sent"],
+                "seed": asset["seed"],
+                "provider": asset["provider"],
+                "model": asset["model"],
+                "parent_version_id": asset["parent_version_id"],
+            },
+            "exported_at": utc_now(),
+        }
+        manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        manifest_sha = sha256_bytes(manifest_bytes)
+
+        with png_path.open("xb") as f:
+            f.write(rgba_bytes)
+        with manifest_path.open("xb") as f:
+            f.write(manifest_bytes)
+
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO exports (
+                    export_id, project_id, asset_id, png_path, manifest_path,
+                    png_sha256, manifest_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    export_id,
+                    asset["project_id"],
+                    asset["asset_id"],
+                    str(png_path),
+                    str(manifest_path),
+                    png_sha,
+                    manifest_sha,
+                    now,
+                ),
+            )
+        return ExportResult(
+            export_id=export_id,
+            project_id=asset["project_id"],
+            asset_id=asset["asset_id"],
+            png_path=png_path,
+            manifest_path=manifest_path,
+            png_sha256=png_sha,
+            manifest_sha256=manifest_sha,
+            manifest=manifest,
+        )
