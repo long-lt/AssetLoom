@@ -26,6 +26,12 @@ from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Re
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.phase4_6 import (
+    export_nine_slice_ui,
+    generate_vfx_overlay,
+    pack_animation_atlas,
+)
+from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
 from backend.storage import AssetLoomStore, verify_outside_mask_preserved
 from prototype.hardware_advisor import (
     HardwareProfile,
@@ -98,7 +104,7 @@ class AssetImportRequest(BaseModel):
 
 
 class JobCreateRequest(BaseModel):
-    job_type: str = Field(..., pattern="^(concept|inpaint)$")
+    job_type: str = Field(..., pattern="^(concept|inpaint|pose)$")
     prompt: str = Field(..., min_length=1)
     negative_prompt: str = ""
     style: str = "cel_shading"
@@ -108,9 +114,53 @@ class JobCreateRequest(BaseModel):
     height: Optional[int] = None
     steps: Optional[int] = None
     source_asset_id: Optional[str] = None
+    master_asset_id: Optional[str] = None
+    action: Optional[str] = None
+    strength: float = Field(default=0.55, ge=0.1, le=0.95)
     mask_box: Optional[List[int]] = None
     mask_b64: Optional[str] = None
     feather_px: int = Field(default=0, ge=0)
+
+
+class CharacterBibleRequest(BaseModel):
+    character_id: str = Field(..., min_length=1, max_length=96)
+    name: str = Field(..., min_length=1, max_length=160)
+    canonical_prompt: str = Field(..., min_length=1)
+    locked_palette: List[str] = Field(default_factory=list)
+    master_asset_id: Optional[str] = None
+    turnaround_asset_ids: List[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class QARequest(BaseModel):
+    reference_asset_id: Optional[str] = None
+    locked_palette: List[str] = Field(default_factory=list)
+    pivot_x: float = Field(default=0.5, ge=0.0, le=1.0)
+    pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
+
+
+class AtlasPackRequest(BaseModel):
+    asset_id: str
+    character_name: str = "Hero"
+    cell_size: int = Field(default=320, ge=64, le=1024)
+    pivot_x: float = Field(default=0.5, ge=0.0, le=1.0)
+    pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
+
+
+class VFXRequest(BaseModel):
+    skill_name: str = Field(..., min_length=1, max_length=120)
+    motif: str = Field(default="wave", pattern="^(wave|drum|ink|slash|burst)$")
+    size: int = Field(default=512, ge=128, le=1024)
+    duration_seconds: float = Field(default=0.45, gt=0.0, le=10.0)
+
+
+class NineSliceRequest(BaseModel):
+    left: int = Field(default=16, ge=0)
+    right: int = Field(default=16, ge=0)
+    top: int = Field(default=16, ge=0)
+    bottom: int = Field(default=16, ge=0)
+    preview_width: int = Field(default=480, ge=32, le=2048)
+    preview_height: int = Field(default=180, ge=32, le=2048)
 
 
 class ExportRequest(BaseModel):
@@ -205,6 +255,42 @@ def create_app(
                     seed=int(res["seed"]),
                     provider=str(res["provider"]),
                     model=str(res["model"]),
+                )
+            elif req.job_type == "pose":
+                if not req.master_asset_id or not req.action:
+                    raise ValueError("pose job requires approved master_asset_id and action")
+                master = store.get_asset(req.master_asset_id)
+                if master["project_id"] != project["project_id"] or master["status"] != "approved":
+                    raise ValueError("master_asset_id must be an approved asset in the same project")
+                master_png = store.read_blob_verified(master["file_hash"])
+                res = _call_worker_json(
+                    f"{worker_url}/generate/pose",
+                    {
+                        "master_image_b64": base64.b64encode(master_png).decode("ascii"),
+                        "action": req.action,
+                        "prompt": prompt_sent,
+                        "negative_prompt": req.negative_prompt,
+                        "style": req.style,
+                        "seed": req.seed,
+                        "strength": req.strength,
+                        "model_id": req.model_id,
+                        "steps": req.steps,
+                    },
+                )
+                pose_png = base64.b64decode(res["image_b64"])
+                asset = store.create_asset_version(
+                    project_id=project["project_id"],
+                    kind="pose",
+                    png_bytes=pose_png,
+                    prompt_raw=req.prompt,
+                    prompt_sent=prompt_sent,
+                    seed=int(res["seed"]),
+                    provider=str(res["provider"]),
+                    model=str(res["model"]),
+                    parent_version_id=master["asset_id"],
+                    action=req.action,
+                    master_rev=master["master_rev"],
+                    master_sha256=master["master_sha256"],
                 )
             else:
                 has_box = bool(req.mask_box and len(req.mask_box) == 4)
@@ -303,6 +389,7 @@ def create_app(
             proj = store.create_project(**body.model_dump())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         except Exception as exc:
             if "UNIQUE constraint failed" in str(exc):
                 raise HTTPException(status_code=409, detail=f"Project already exists: {body.project_id}") from exc
@@ -380,6 +467,177 @@ def create_app(
             }
             broker.publish("asset_exported", payload)
             return payload
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/exports")
+    def list_exports(project_id: str) -> Dict[str, Any]:
+        try:
+            rows = store.list_exports(project_id)
+            return {
+                "project_id": project_id,
+                "exports": [
+                    {
+                        "export_id": r["export_id"],
+                        "asset_id": r["asset_id"],
+                        "png_sha256": r["png_sha256"],
+                        "manifest_sha256": r["manifest_sha256"],
+                        "png_url": f"/api/exports/{r['export_id']}/png",
+                        "manifest_url": f"/api/exports/{r['export_id']}/manifest",
+                        "created_at": r["created_at"],
+                    }
+                    for r in rows
+                ],
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/exports/{export_id}/{kind}")
+    def download_export(export_id: str, kind: str) -> Response:
+        if kind not in {"png", "manifest"}:
+            raise HTTPException(status_code=404, detail="Not found")
+        try:
+            rec = store.get_export(export_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        path = Path(rec["png_path"] if kind == "png" else rec["manifest_path"])
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Export file missing")
+        media = "image/png" if kind == "png" else "application/json; charset=utf-8"
+        return Response(
+            content=path.read_bytes(),
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+        )
+
+    # --- Phase 3: CPU Auto-QA, Character Bible, Production Planner ---
+
+    @app.post("/api/assets/{asset_id}/qa")
+    def run_asset_qa(asset_id: str, body: Optional[QARequest] = None) -> Dict[str, Any]:
+        req = body or QARequest()
+        try:
+            asset = store.get_asset(asset_id)
+            png_bytes = store.read_blob_verified(asset["file_hash"])
+            ref_bytes: Optional[bytes] = None
+            if req.reference_asset_id:
+                ref_asset = store.get_asset(req.reference_asset_id)
+                ref_bytes = store.read_blob_verified(ref_asset["file_hash"])
+            return evaluate_asset_qa(
+                png_bytes,
+                reference_png=ref_bytes,
+                locked_palette_hex=req.locked_palette,
+                pivot=(req.pivot_x, req.pivot_y),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/characters")
+    def list_characters(project_id: str) -> Dict[str, Any]:
+        try:
+            return {"project_id": project_id, "characters": store.list_character_bibles(project_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/characters", status_code=201)
+    def upsert_character(project_id: str, body: CharacterBibleRequest) -> Dict[str, Any]:
+        try:
+            return store.upsert_character_bible(project_id=project_id, **body.model_dump())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/plan")
+    def project_plan(
+        project_id: str,
+        seconds_per_keyframe_gpu: float = Query(default=18.0, gt=0.0, le=600.0),
+        minutes_per_character_review: float = Query(default=4.0, gt=0.0, le=120.0),
+    ) -> Dict[str, Any]:
+        try:
+            proj = store.get_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return estimate_production_plan(
+            expected_roster_size=proj["expected_roster_size"],
+            actions=proj["actions"],
+            cell_size=proj["cell_size"],
+            gpu_hour_budget=proj["gpu_hour_budget"],
+            review_hour_budget=proj["review_hour_budget"],
+            seconds_per_keyframe_gpu=seconds_per_keyframe_gpu,
+            minutes_per_character_review=minutes_per_character_review,
+        )
+
+    # --- Phase 4-6: Animation Atlas, VFX Overlay, UI 9-Slice ---
+
+    @app.post("/api/projects/{project_id}/atlas", status_code=201)
+    def create_atlas(project_id: str, body: AtlasPackRequest) -> Dict[str, Any]:
+        try:
+            proj = store.get_project(project_id)
+            asset = store.get_asset(body.asset_id)
+            if asset["project_id"] != project_id or asset["status"] != "approved":
+                raise ValueError("Atlas packing requires an approved asset in the same project")
+            raw = store.read_blob_verified(asset["file_hash"])
+            res = pack_animation_atlas(
+                out_dir=store.exports_dir / "atlases",
+                project_id=project_id,
+                character_name=body.character_name,
+                base_png=raw,
+                cell_size=body.cell_size,
+                pivot=(body.pivot_x, body.pivot_y),
+                target_engine=proj["target_engine"],
+            )
+            return {
+                "atlas_id": res["atlas_id"],
+                "png_sha256": res["png_sha256"],
+                "manifest": res["manifest"],
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/vfx", status_code=201)
+    def create_vfx(project_id: str, body: VFXRequest) -> Dict[str, Any]:
+        try:
+            store.get_project(project_id)
+            res = generate_vfx_overlay(
+                out_dir=store.exports_dir / "vfx",
+                project_id=project_id,
+                skill_name=body.skill_name,
+                motif=body.motif,
+                size=body.size,
+                duration_seconds=body.duration_seconds,
+            )
+            return {
+                "vfx_id": res["vfx_id"],
+                "png_sha256": res["png_sha256"],
+                "timing": res["timing"],
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/assets/{asset_id}/nine-slice", status_code=201)
+    def create_nine_slice(asset_id: str, body: NineSliceRequest) -> Dict[str, Any]:
+        try:
+            asset = store.get_asset(asset_id)
+            raw = store.read_blob_verified(asset["file_hash"])
+            res = export_nine_slice_ui(
+                out_dir=store.exports_dir / "nine_slice",
+                project_id=asset["project_id"],
+                source_png=raw,
+                left=body.left,
+                right=body.right,
+                top=body.top,
+                bottom=body.bottom,
+                preview_size=(body.preview_width, body.preview_height),
+            )
+            return {"slice_id": res["slice_id"], "manifest": res["manifest"]}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

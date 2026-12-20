@@ -1,0 +1,337 @@
+import { FormEvent, useState } from "react";
+import {
+  api,
+  AssetVersion,
+  CharacterBible,
+  ExportRecord,
+  ProductionPlan,
+  QAReport,
+} from "../api";
+
+interface Props {
+  projectId: string;
+  selectedAsset: AssetVersion | null;
+  assets: AssetVersion[];
+  exportsList: ExportRecord[];
+  characters: CharacterBible[];
+  plan: ProductionPlan | null;
+  onRefresh: () => void;
+  onNotify: (kind: "info" | "error", text: string) => void;
+}
+
+export function PhaseToolsPanel({
+  projectId,
+  selectedAsset,
+  assets,
+  exportsList,
+  characters,
+  plan,
+  onRefresh,
+  onNotify,
+}: Props) {
+  const [qaReport, setQaReport] = useState<QAReport | null>(null);
+  const [paletteText, setPaletteText] = useState("#2B4C7E,#D9A441,#8C2D19");
+
+  const [charId, setCharId] = useState("VN-029");
+  const [charName, setCharName] = useState("Lý Thường Kiệt");
+  const [charPrompt, setCharPrompt] = useState("Vietnamese Song-era general, teal armor, antique bronze sword");
+
+  const [vfxSkill, setVfxSkill] = useState("Nam Quốc Sơn Hà");
+  const [vfxMotif, setVfxMotif] = useState("wave");
+  const [sliceMargin, setSliceMargin] = useState(16);
+  const [phaseOutput, setPhaseOutput] = useState<string>("");
+
+  const approvedAssets = assets.filter((a) => a.status === "approved");
+
+  async function handleRunQa() {
+    if (!selectedAsset) return;
+    try {
+      const palette = paletteText
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => /^#?[0-9a-fA-F]{6}$/.test(s));
+      const rep = await api.runQa(selectedAsset.asset_id, {
+        reference_asset_id: selectedAsset.parent_version_id || undefined,
+        locked_palette: palette,
+      });
+      setQaReport(rep);
+      onNotify(
+        rep.passed ? "info" : "error",
+        rep.passed
+          ? `QA tự động CPU đạt (${selectedAsset.asset_id}).`
+          : `QA phát hiện ${rep.issues.length} cảnh báo cần kiểm tra.`
+      );
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
+  async function handleSaveBible(e: FormEvent) {
+    e.preventDefault();
+    if (!projectId) return;
+    try {
+      const palette = paletteText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const master = selectedAsset?.status === "approved" ? selectedAsset.asset_id : approvedAssets[0]?.asset_id;
+      await api.upsertCharacter(projectId, {
+        character_id: charId.trim(),
+        name: charName.trim(),
+        canonical_prompt: charPrompt.trim(),
+        locked_palette: palette,
+        master_asset_id: master || null,
+      });
+      onRefresh();
+      onNotify("info", `Đã lưu Character Bible cho ${charId}.`);
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
+  async function handlePackAtlas() {
+    if (!projectId || !selectedAsset) return;
+    try {
+      const res = await api.packAtlas(projectId, {
+        asset_id: selectedAsset.asset_id,
+        character_name: charName || selectedAsset.asset_id,
+        cell_size: 320,
+      });
+      setPhaseOutput(JSON.stringify(res.manifest, null, 2));
+      onNotify("info", `Đã đóng gói Animation Atlas ${res.atlas_id} (SHA-256: ${res.png_sha256.slice(0, 12)}...).`);
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
+  async function handleGenerateVfx() {
+    if (!projectId) return;
+    try {
+      const res = await api.generateVfx(projectId, {
+        skill_name: vfxSkill,
+        motif: vfxMotif,
+      });
+      setPhaseOutput(JSON.stringify(res.timing, null, 2));
+      onNotify("info", `Đã tạo VFX Overlay ${res.vfx_id} (${vfxMotif}).`);
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
+  async function handleNineSlice() {
+    if (!selectedAsset) return;
+    try {
+      const res = await api.sliceNine(selectedAsset.asset_id, {
+        left: sliceMargin,
+        right: sliceMargin,
+        top: sliceMargin,
+        bottom: sliceMargin,
+      });
+      setPhaseOutput(JSON.stringify(res.manifest, null, 2));
+      onNotify("info", `Đã xuất UI 9-Slice ${res.slice_id} (Godot StyleBoxTexture + Unity border).`);
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-4 lg:grid-cols-2">
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs">
+          <h2 className="text-sm font-semibold text-slate-100">
+            Phase 3 · Character Bible ({characters.length})
+          </h2>
+          <form onSubmit={handleSaveBible} className="mt-3 space-y-2">
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                value={charId}
+                onChange={(e) => setCharId(e.target.value)}
+                placeholder="Mã nhân vật (vd: VN-029)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              />
+              <input
+                value={charName}
+                onChange={(e) => setCharName(e.target.value)}
+                placeholder="Tên nhân vật"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+              />
+            </div>
+            <input
+              value={charPrompt}
+              onChange={(e) => setCharPrompt(e.target.value)}
+              placeholder="Mô tả chuẩn (canonical prompt)"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+            />
+            <input
+              value={paletteText}
+              onChange={(e) => setPaletteText(e.target.value)}
+              placeholder="Bảng màu khóa hex (ngăn cách dấu phẩy)"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono"
+            />
+            <button
+              type="submit"
+              disabled={!projectId}
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+            >
+              Lưu Character Bible
+            </button>
+          </form>
+          <div className="mt-3 space-y-1.5">
+            {characters.map((c) => (
+              <div key={c.character_id} className="rounded border border-slate-800 bg-slate-950/60 p-2">
+                <div className="font-semibold text-slate-200">
+                  {c.character_id} · {c.name}
+                </div>
+                <div className="text-slate-400">{c.canonical_prompt}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-100">
+              Phase 3 · CPU Auto-QA &amp; Máy tính kế hoạch
+            </h2>
+            <button
+              type="button"
+              disabled={!selectedAsset}
+              onClick={handleRunQa}
+              className="rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+            >
+              Chạy QA CPU
+            </button>
+          </div>
+
+          {qaReport && (
+            <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 font-mono text-[11px]">
+              <div className={qaReport.passed ? "text-emerald-400" : "text-amber-300"}>
+                Kết quả: {qaReport.passed ? "PASS" : "CẦN KIỂM TRA"} · Alpha:{" "}
+                {(qaReport.alpha_coverage * 100).toFixed(1)}% · Green spill:{" "}
+                {qaReport.green_spill_pixels}px · Lệch chân: {qaReport.foot_offset_px ?? "N/A"}px
+              </div>
+              {qaReport.palette_distance !== null && (
+                <div className="text-slate-300">
+                  Khoảng cách bảng màu: {qaReport.palette_distance} · Silhouette IoU:{" "}
+                  {qaReport.silhouette_iou ?? "N/A"}
+                </div>
+              )}
+              {qaReport.issues.length > 0 && (
+                <ul className="mt-1 list-disc pl-4 text-amber-300">
+                  {qaReport.issues.map((iss, i) => (
+                    <li key={i}>{iss}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {plan && (
+            <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-slate-300">
+              <div className="font-semibold text-slate-100">
+                Kế hoạch dự án ({plan.expected_roster_size} nhân vật · {plan.actions_count} hành động)
+              </div>
+              <div className="mt-1 font-mono text-[11px]">
+                Tổng keyframe: {plan.total_keyframes} · Ước tính GPU: {plan.estimated_gpu_hours}h /{" "}
+                {plan.gpu_hour_budget}h · Duyệt tay: {plan.estimated_review_hours}h /{" "}
+                {plan.review_hour_budget}h · Lưu trữ PNG: ~{plan.estimated_png_storage_gb} GB
+              </div>
+              {plan.warnings.length > 0 && (
+                <div className="mt-1 text-amber-300">{plan.warnings.join(" | ")}</div>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+
+      <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs">
+        <h2 className="text-sm font-semibold text-slate-100">
+          Phase 4–6 · Animation Atlas · VFX Overlay · UI 9-Slice &amp; Tải gói Export
+        </h2>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!selectedAsset || selectedAsset.status !== "approved"}
+            onClick={handlePackAtlas}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+          >
+            Đóng gói Animation Atlas (320px)
+          </button>
+
+          <input
+            value={vfxSkill}
+            onChange={(e) => setVfxSkill(e.target.value)}
+            className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+          />
+          <select
+            value={vfxMotif}
+            onChange={(e) => setVfxMotif(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+          >
+            <option value="wave">wave</option>
+            <option value="drum">drum</option>
+            <option value="ink">ink</option>
+            <option value="slash">slash</option>
+            <option value="burst">burst</option>
+          </select>
+          <button
+            type="button"
+            disabled={!projectId}
+            onClick={handleGenerateVfx}
+            className="rounded-lg bg-teal-600 px-3 py-1.5 font-medium text-white hover:bg-teal-500 disabled:opacity-40"
+          >
+            Tạo VFX Overlay
+          </button>
+
+          <label className="flex items-center gap-1 text-slate-300">
+            Lề 9-slice
+            <input
+              type="number"
+              value={sliceMargin}
+              onChange={(e) => setSliceMargin(Number(e.target.value))}
+              className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={!selectedAsset}
+            onClick={handleNineSlice}
+            className="rounded-lg bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-500 disabled:opacity-40"
+          >
+            Cắt UI 9-Slice
+          </button>
+        </div>
+
+        {exportsList.length > 0 && (
+          <div className="mt-3 space-y-1.5">
+            <div className="font-semibold text-slate-300">Gói Export đã tạo ({exportsList.length}):</div>
+            {exportsList.map((ex) => (
+              <div
+                key={ex.export_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px]"
+              >
+                <span>
+                  {ex.export_id} ({ex.asset_id}) · SHA-256: {ex.png_sha256.slice(0, 12)}...
+                </span>
+                <div className="flex gap-2">
+                  <a href={ex.png_url} className="text-emerald-400 underline">
+                    Tải PNG RGBA
+                  </a>
+                  <a href={ex.manifest_url} className="text-sky-400 underline">
+                    Tải Manifest JSON
+                  </a>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {phaseOutput && (
+          <pre className="mt-3 max-h-48 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-300">
+            {phaseOutput}
+          </pre>
+        )}
+      </section>
+    </div>
+  );
+}

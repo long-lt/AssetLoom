@@ -163,7 +163,11 @@ class DiffusersEngine:
             )
 
         import torch  # type: ignore
-        from diffusers import AutoPipelineForInpainting, AutoPipelineForText2Image  # type: ignore
+        from diffusers import (  # type: ignore
+            AutoPipelineForImage2Image,
+            AutoPipelineForInpainting,
+            AutoPipelineForText2Image,
+        )
 
         key = (task, plan["model_id"], plan["precision"])
         if self._pipeline is not None and self._loaded_key == key:
@@ -175,7 +179,12 @@ class DiffusersEngine:
         elif plan["precision"] == "bf16" and plan["backend"] in {"cuda", "mps", "rocm"}:
             dtype = torch.bfloat16
 
-        cls = AutoPipelineForInpainting if task == "inpaint" else AutoPipelineForText2Image
+        if task == "inpaint":
+            cls = AutoPipelineForInpainting
+        elif task == "pose":
+            cls = AutoPipelineForImage2Image
+        else:
+            cls = AutoPipelineForText2Image
         t0 = time.perf_counter()
         kwargs: Dict[str, Any] = {"torch_dtype": dtype, "use_safetensors": True}
         if dtype == torch.float16:
@@ -308,6 +317,57 @@ class DiffusersEngine:
                 "image_b64": base64.b64encode(final_png).decode("ascii"),
             }
 
+    def generate_pose(
+        self,
+        *,
+        master_png: bytes,
+        action: str,
+        prompt: str,
+        negative_prompt: str = "",
+        style: str = "cel_shading",
+        seed: int = 42,
+        strength: float = 0.55,
+        model_id: Optional[str] = None,
+        steps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            master = Image.open(io.BytesIO(master_png)).convert("RGB")
+            plan = self.resolve_plan(style, model_id=model_id, width=master.width, height=master.height, steps=steps)
+            pipe, load_s = self._load_pipeline("pose", plan)
+            import torch  # type: ignore
+
+            gen = torch.Generator(device="cpu").manual_seed(int(seed))
+            pose_prompt = f"{prompt}, action pose: {action}, keep exact character identity and outfit"
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                img = pipe(
+                    prompt=pose_prompt,
+                    negative_prompt=negative_prompt or None,
+                    image=master,
+                    strength=float(strength),
+                    num_inference_steps=plan["steps"],
+                    generator=gen,
+                ).images[0].convert("RGBA")
+            gen_s = round(time.perf_counter() - t0, 2)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+            return {
+                "provider": f"diffusers_{plan['backend']}",
+                "model": plan["model_id"],
+                "precision": plan["precision"],
+                "device": self.hw.gpu_name or self.hw.cpu_name,
+                "action": action,
+                "width": img.width,
+                "height": img.height,
+                "steps": plan["steps"],
+                "seed": int(seed),
+                "load_s": load_s,
+                "generation_s": gen_s,
+                "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                "image_b64": base64.b64encode(png_bytes).decode("ascii"),
+            }
+
 
 class GPUWorkerHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -416,6 +476,26 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     negative_prompt=str(body.get("negative_prompt", "")),
                     style=str(body.get("style", "cel_shading")),
                     seed=int(body.get("seed", 42)),
+                    model_id=body.get("model_id"),
+                    steps=body.get("steps"),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if parsed.path == "/generate/pose":
+                prompt = str(body.get("prompt", "")).strip()
+                action = str(body.get("action", "")).strip()
+                master_b64 = body.get("master_image_b64")
+                if not prompt or not action or not isinstance(master_b64, str) or not master_b64:
+                    raise ValueError("prompt, action, and master_image_b64 are required")
+                res = self.server.engine.generate_pose(
+                    master_png=base64.b64decode(master_b64),
+                    action=action,
+                    prompt=prompt,
+                    negative_prompt=str(body.get("negative_prompt", "")),
+                    style=str(body.get("style", "cel_shading")),
+                    seed=int(body.get("seed", 42)),
+                    strength=float(body.get("strength", 0.55)),
                     model_id=body.get("model_id"),
                     steps=body.get("steps"),
                 )

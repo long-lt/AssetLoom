@@ -2,14 +2,18 @@ import { ChangeEvent, FormEvent, useEffect, useState } from "react";
 import {
   api,
   AssetVersion,
+  CharacterBible,
+  ExportRecord,
   HardwareReport,
   HealthInfo,
   JobRecord,
   ModelRec,
+  ProductionPlan,
   ProjectProfile,
 } from "./api";
 import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
+import { PhaseToolsPanel } from "./components/PhaseToolsPanel";
 
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -22,7 +26,11 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState("");
   const [assets, setAssets] = useState<AssetVersion[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
+  const [characters, setCharacters] = useState<CharacterBible[]>([]);
+  const [plan, setPlan] = useState<ProductionPlan | null>(null);
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
+  const [poseAction, setPoseAction] = useState("attack");
 
   const [newProjId, setNewProjId] = useState("svhk_pilot");
   const [newProjName, setNewProjName] = useState("Sử Việt: Hào Kiệt");
@@ -40,9 +48,18 @@ export default function App() {
 
   async function refreshProjectData(projectId: string) {
     if (!projectId) return;
-    const [aRes, jRes] = await Promise.all([api.listAssets(projectId), api.listJobs(projectId)]);
+    const [aRes, jRes, eRes, cRes, pRes] = await Promise.all([
+      api.listAssets(projectId),
+      api.listJobs(projectId),
+      api.listExports(projectId),
+      api.listCharacters(projectId),
+      api.getPlan(projectId),
+    ]);
     setAssets(aRes.assets);
     setJobs(jRes.jobs);
+    setExportsList(eRes.exports);
+    setCharacters(cRes.characters);
+    setPlan(pRes);
     if (!selectedAssetId && aRes.assets.length > 0) {
       setSelectedAssetId(aRes.assets[aRes.assets.length - 1].asset_id);
     }
@@ -143,7 +160,7 @@ export default function App() {
     reader.readAsDataURL(file);
   }
 
-  async function handleSubmitJob(jobType: "concept" | "inpaint") {
+  async function handleSubmitJob(jobType: "concept" | "inpaint" | "pose") {
     if (!activeProjectId) return;
     try {
       const payload: Record<string, unknown> = {
@@ -153,7 +170,15 @@ export default function App() {
         seed,
         model_id: selectedModelId || undefined,
       };
-      if (jobType === "inpaint") {
+      if (jobType === "pose") {
+        const master =
+          selectedAsset?.status === "approved"
+            ? selectedAsset
+            : assets.find((a) => a.status === "approved");
+        if (!master) throw new Error("Cần khóa ít nhất một Character Master (Approved) trước khi tạo Pose.");
+        payload.master_asset_id = master.asset_id;
+        payload.action = poseAction;
+      } else if (jobType === "inpaint") {
         if (!selectedAsset) throw new Error("Hãy chọn một ảnh gốc trước khi inpaint.");
         if (!maskSel.maskBox && !maskSel.maskB64) {
           throw new Error("Hãy vẽ vùng mask trên Canvas trước khi inpaint.");
@@ -354,6 +379,26 @@ export default function App() {
                   >
                     Gửi Job Inpaint theo Mask
                   </button>
+                  <select
+                    value={poseAction}
+                    onChange={(e) => setPoseAction(e.target.value)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                  >
+                    <option value="idle">idle</option>
+                    <option value="attack">attack</option>
+                    <option value="skill">skill</option>
+                    <option value="hit">hit</option>
+                    <option value="victory">victory</option>
+                    <option value="death">death</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!activeProjectId}
+                    onClick={() => handleSubmitJob("pose")}
+                    className="rounded-lg bg-fuchsia-600 px-3 py-1.5 font-medium text-white hover:bg-fuchsia-500 disabled:opacity-40"
+                  >
+                    Gửi Job Pose bám Master
+                  </button>
                 </div>
               </div>
             </section>
@@ -457,6 +502,17 @@ export default function App() {
             </section>
           </div>
         </div>
+
+        <PhaseToolsPanel
+          projectId={activeProjectId}
+          selectedAsset={selectedAsset}
+          assets={assets}
+          exportsList={exportsList}
+          characters={characters}
+          plan={plan}
+          onRefresh={() => refreshProjectData(activeProjectId).catch(() => {})}
+          onNotify={(kind, text) => setNotice({ kind, text })}
+        />
       </main>
     </div>
   );

@@ -76,6 +76,58 @@ export interface HardwareReport {
   warnings: string[];
 }
 
+export interface ExportRecord {
+  export_id: string;
+  asset_id: string;
+  png_sha256: string;
+  manifest_sha256: string;
+  png_url: string;
+  manifest_url: string;
+  created_at: string;
+}
+
+export interface CharacterBible {
+  character_id: string;
+  project_id: string;
+  name: string;
+  canonical_prompt: string;
+  locked_palette: string[];
+  master_asset_id: string | null;
+  turnaround_asset_ids: string[];
+  notes: string;
+}
+
+export interface QAReport {
+  passed: boolean;
+  width: number;
+  height: number;
+  foreground_pixels: number;
+  alpha_coverage: number;
+  bbox: number[] | null;
+  touches_edge: boolean;
+  foot_offset_px: number | null;
+  green_spill_pixels: number;
+  silhouette_iou: number | null;
+  reference_rgb_diff: number | null;
+  palette_distance: number | null;
+  issues: string[];
+}
+
+export interface ProductionPlan {
+  expected_roster_size: number;
+  actions_count: number;
+  keyframes_per_character: number;
+  total_keyframes: number;
+  estimated_gpu_hours: number;
+  estimated_review_hours: number;
+  gpu_hour_budget: number;
+  review_hour_budget: number;
+  atlas_uncompressed_mb_per_character: number;
+  estimated_png_storage_gb: number;
+  within_budget: boolean;
+  warnings: string[];
+}
+
 export interface HealthInfo {
   status: string;
   db_path: string;
@@ -134,4 +186,46 @@ export const api = {
     fetch(`/api/jobs?project_id=${encodeURIComponent(projectId)}`).then((r) =>
       handleJson<{ jobs: JobRecord[] }>(r)
     ),
+  listExports: (projectId: string) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/exports`).then((r) =>
+      handleJson<{ exports: ExportRecord[] }>(r)
+    ),
+  runQa: (assetId: string, payload: Record<string, unknown>) =>
+    fetch(`/api/assets/${encodeURIComponent(assetId)}/qa`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<QAReport>(r)),
+  listCharacters: (projectId: string) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/characters`).then((r) =>
+      handleJson<{ characters: CharacterBible[] }>(r)
+    ),
+  upsertCharacter: (projectId: string, payload: Record<string, unknown>) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/characters`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<CharacterBible>(r)),
+  getPlan: (projectId: string) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/plan`).then((r) =>
+      handleJson<ProductionPlan>(r)
+    ),
+  packAtlas: (projectId: string, payload: Record<string, unknown>) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/atlas`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ atlas_id: string; png_sha256: string; manifest: Record<string, unknown> }>(r)),
+  generateVfx: (projectId: string, payload: Record<string, unknown>) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/vfx`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ vfx_id: string; png_sha256: string; timing: Record<string, unknown> }>(r)),
+  sliceNine: (assetId: string, payload: Record<string, unknown>) =>
+    fetch(`/api/assets/${encodeURIComponent(assetId)}/nine-slice`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ slice_id: string; manifest: Record<string, unknown> }>(r)),
 };

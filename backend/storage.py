@@ -160,6 +160,20 @@ class AssetLoomStore:
                     manifest_sha256 TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS character_bibles (
+                    character_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    name TEXT NOT NULL,
+                    canonical_prompt TEXT NOT NULL,
+                    locked_palette_json TEXT NOT NULL,
+                    master_asset_id TEXT,
+                    turnaround_ids_json TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, character_id)
+                );
                 """
             )
 
@@ -562,3 +576,100 @@ class AssetLoomStore:
             manifest_sha256=manifest_sha,
             manifest=manifest,
         )
+
+    def get_export(self, export_id: str) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM exports WHERE export_id = ?", (export_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown export_id: {export_id}")
+        return dict(row)
+
+    def list_exports(self, project_id: str) -> List[Dict[str, Any]]:
+        self.get_project(project_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM exports WHERE project_id = ? ORDER BY created_at DESC",
+                (project_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Character Bibles (Phase 3) ---
+
+    def _row_to_bible(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["locked_palette"] = json.loads(d.pop("locked_palette_json"))
+        d["turnaround_asset_ids"] = json.loads(d.pop("turnaround_ids_json"))
+        return d
+
+    def upsert_character_bible(
+        self,
+        *,
+        project_id: str,
+        character_id: str,
+        name: str,
+        canonical_prompt: str,
+        locked_palette: Optional[List[str]] = None,
+        master_asset_id: Optional[str] = None,
+        turnaround_asset_ids: Optional[List[str]] = None,
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        if not SAFE_ID_RE.match(character_id):
+            raise ValueError(f"Invalid character_id: {character_id!r}")
+        self.get_project(project_id)
+        if master_asset_id:
+            master = self.get_asset(master_asset_id)
+            if master["project_id"] != project_id or master["status"] != "approved":
+                raise ValueError("master_asset_id must be an approved asset in the same project")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO character_bibles (
+                    character_id, project_id, name, canonical_prompt,
+                    locked_palette_json, master_asset_id, turnaround_ids_json,
+                    notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, character_id) DO UPDATE SET
+                    name = excluded.name,
+                    canonical_prompt = excluded.canonical_prompt,
+                    locked_palette_json = excluded.locked_palette_json,
+                    master_asset_id = excluded.master_asset_id,
+                    turnaround_ids_json = excluded.turnaround_ids_json,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    character_id,
+                    project_id,
+                    name,
+                    canonical_prompt,
+                    json.dumps(locked_palette or [], ensure_ascii=False),
+                    master_asset_id,
+                    json.dumps(turnaround_asset_ids or [], ensure_ascii=False),
+                    notes,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_character_bible(project_id, character_id)
+
+    def get_character_bible(self, project_id: str, character_id: str) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM character_bibles WHERE project_id = ? AND character_id = ?",
+                (project_id, character_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown character_id {character_id!r} in project {project_id!r}")
+        return self._row_to_bible(row)
+
+    def list_character_bibles(self, project_id: str) -> List[Dict[str, Any]]:
+        self.get_project(project_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM character_bibles WHERE project_id = ? ORDER BY character_id ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_bible(r) for r in rows]
