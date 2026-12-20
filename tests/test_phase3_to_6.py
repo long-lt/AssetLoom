@@ -335,6 +335,36 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
         self.assertIsNone(eng._pipeline)
         self.assertIsNone(eng._loaded_key)
 
+    def test_d4_benchmark_harness_reports_honest_status_without_mocking(self) -> None:
+        import threading
+        from workers.benchmark_d4_pilot import run_d4_benchmark
+        from workers.gpu_worker import GPUWorkerHTTPServer, check_ai_runtime
+
+        worker = GPUWorkerHTTPServer(("127.0.0.1", 0))
+        port = worker.server_address[1]
+        t = threading.Thread(target=worker.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                report = run_d4_benchmark(
+                    worker_url=f"http://127.0.0.1:{port}",
+                    out_dir=out_dir,
+                    target_cell_px=256,
+                )
+                self.assertEqual(report["schema"], "assetloom-g0-d4-benchmark-v1")
+                self.assertEqual(len(report["cases"]), 3)
+                self.assertTrue((out_dir / "g0_d4_report.json").is_file())
+                self.assertTrue((out_dir / "g0_d4_report.md").is_file())
+                if not check_ai_runtime()["runtime_ready"]:
+                    self.assertFalse(report["all_styles_succeeded"])
+                    for c in report["cases"]:
+                        self.assertEqual(c["status"], "blocked_runtime")
+                        self.assertEqual(c["http_status"], 503)
+        finally:
+            worker.shutdown()
+            worker.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

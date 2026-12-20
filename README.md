@@ -11,20 +11,20 @@
   - Kiểm chứng hợp đồng luồng `prompt → draft → approve Character Master (khóa master_rev & SHA-256) → sửa vùng mask → tạo pose bám master → export PNG RGBA + manifest JSON`.
   - Hỗ trợ trình xem nháp AI thật tách biệt (`--real-draft-dir`) và cổng cố định `127.0.0.1:18761`.
 - **Phase 1–2 — FastAPI Backend, GPU Worker HTTP & Mask/Infill (`backend/`, `workers/gpu_worker.py`)**:
-  - **SQLite (WAL mode)** + **Content-Addressed SHA-256 Blob Store** bất biến, tách bạch tuyệt đối `draft` và `approved`, không ghi đè gói xuất cũ.
-  - **GPU Worker HTTP độc lập** (`workers/gpu_worker.py`) tích hợp `hardware_advisor`, cung cấp `/health`, `/recommend`, `/generate/concept`, `/generate/inpaint`, `/generate/pose`. Khi thiếu `torch`/`diffusers`, trả **HTTP 503** báo lỗi thật (không giả lập ảnh).
-  - **Xử lý ảnh & Mask (`backend/image_ops.py`)**: hỗ trợ cả mask chữ nhật và mask cọ tự do (`mask_b64`), infill vùng che trước khi inpaint, bảo toàn **100% từng pixel RGBA ngoài `mask + feather_px`**, và nhúng provenance JSON vào PNG `tEXt` chunk.
-  - **Hàng đợi Job nền + SSE (`/api/events`)** cập nhật trạng thái thời gian thực; tải trực tiếp gói xuất qua `/api/exports/{id}/png` và `/api/exports/{id}/manifest`.
+  - **SQLite (WAL mode)** + **Content-Addressed SHA-256 Blob Store** bất biến, tách bạch tuyệt đối `draft` và `approved`, tự phục hồi job gián đoạn khi restart server và không ghi đè gói xuất cũ.
+  - **GPU Worker HTTP độc lập** (`workers/gpu_worker.py`) tích hợp `hardware_advisor`, tự giải phóng VRAM khi chuyển pipeline, hỗ trợ cả SDXL/SD1.5 lẫn FLUX.1-schnell và hook IP-Adapter cho `/generate/pose`. Khi thiếu `torch`/`diffusers`, trả **HTTP 503** báo lỗi thật (không giả lập ảnh).
+  - **Xử lý ảnh & Mask (`backend/image_ops.py`)**: hỗ trợ mask chữ nhật & cọ tự do (`mask_b64`), infill trước inpaint, **đổi màu bằng code (`/api/assets/{id}/recolor`)**, **tách nền Sprite RGBA + khử viền xanh (`/api/assets/{id}/cutout`)**, bảo toàn **100% từng pixel RGBA ngoài `mask + feather_px`**, và nhúng provenance JSON vào PNG `tEXt` chunk.
+  - **Hàng đợi Job nền + SSE (`/api/events`)** kèm keep-alive heartbeat; tải trực tiếp gói xuất qua `/api/exports/{id}/png` và `/api/exports/{id}/manifest`.
 - **Phase 3 — Character Bible, CPU Auto-QA & Production Planner (`backend/qa_metrics.py`)**:
-  - **Character Bible**: lưu `canonical_prompt`, bảng màu khóa hex, turnaround và liên kết `master_asset_id` đã duyệt.
-  - **CPU Auto-QA** (chạy thuần CPU, không tranh VRAM): đo tỉ lệ alpha, kiểm tra chạm biên, phát hiện viền xanh (`green_spill`), độ lệch chân so với pivot, `silhouette_iou` và khoảng cách bảng màu khóa.
+  - **Character Bible**: lưu `canonical_prompt`, bảng màu khóa hex, turnaround và liên kết `master_asset_id` đã duyệt; nạp nhanh prompt & bảng màu vào Studio.
+  - **CPU Auto-QA** (chạy thuần CPU, không tranh VRAM): đo tỉ lệ alpha, kiểm tra chạm biên, phát hiện viền xanh (`green_spill`), độ lệch chân so với pivot, `silhouette_iou` **đã căn neo**, **CPU visual embedding similarity**, **đo sai lệch ngoài vùng mask** và khoảng cách bảng màu khóa.
   - **Máy tính kế hoạch động**: ước tính giờ GPU, giờ duyệt tay, dung lượng PNG và cảnh báo vượt trần ngân sách theo từng `ProductionProfile`.
 - **Phase 4–6 — Animation Atlas, VFX Overlay & UI 9-Slice (`backend/phase4_6.py`)**:
-  - **Animation Atlas Packer**: đóng gói từ asset `approved` thành spritesheet PNG RGBA (nhúng provenance) + Frame Map JSON tương thích Godot 4 / Unity.
+  - **Animation Atlas Packer**: đóng gói từ **nhiều khung pose `approved` thật (`clip_asset_ids`)** hoặc fallback biến đổi code thành spritesheet PNG RGBA (nhúng provenance) + Frame Map JSON tương thích Godot 4 / Unity.
   - **VFX Overlay Generator**: tạo lớp hiệu ứng kỹ năng tách rời sprite (`wave`, `drum`, `ink`, `slash`, `burst`) + `timing.json`.
-  - **UI 9-Slice Slicer**: kiểm tra lề, tạo ảnh preview kéo giãn và xuất cấu hình `StyleBoxTexture` (Godot 4) + `unity_sprite_border` (Unity).
+  - **UI 9-Slice Slicer**: chỉ xuất từ asset `approved`, hỗ trợ 4 lề độc lập (`L/R/T/B`), tạo ảnh preview kéo giãn và xuất cấu hình `StyleBoxTexture` (Godot 4) + `unity_sprite_border` (Unity).
 - **Frontend Studio (`frontend/`)**:
-  - **React 19 + TypeScript + Vite + Tailwind CSS + Konva**, hỗ trợ vẽ mask cọ tự do / hình chữ nhật trên Canvas, chọn model theo cấu hình PC, theo dõi Job Queue qua SSE, quản lý Character Bible, chạy CPU Auto-QA và xuất Atlas / VFX / UI 9-Slice.
+  - **React 19 + TypeScript + Vite + Tailwind CSS + Konva**, hỗ trợ vẽ mask cọ tự do (Undo/Redo, Zoom, Touch) / hình chữ nhật, **So sánh phiên bản (Slider / Song song)**, **Hàng đợi duyệt (Review Queue)**, cấu hình đầy đủ Production Profile, chọn model theo PC, SSE realtime, Character Bible, CPU Auto-QA, Recolor/Cutout và xuất Multi-Frame Atlas / VFX / 9-Slice.
 
 ---
 
@@ -36,7 +36,7 @@ AssetLoom/
 ├── frontend/                 # React + TypeScript + Vite + Tailwind + Konva Studio UI
 ├── prototype/                # Phase 0 offline mock CLI/Web Pilot & Hardware Advisor
 ├── workers/                  # GPU Worker HTTP (gpu_worker.py), SDXL pilot & SVHK bulk/Godot QA workers
-├── tests/                    # Bộ kiểm thử unittest & integration tests (26 tests)
+├── tests/                    # Bộ kiểm thử unittest & integration tests (29 tests)
 └── docs/                     # SPEC_V3.md, THIRD_PARTY.md và các báo cáo QA thực tế
 ```
 
@@ -84,6 +84,9 @@ Mở `http://127.0.0.1:18761/`. Cổng mặc định là cố định; nếu c�
 ```bash
 # Toàn bộ Python unit & integration tests
 python -m unittest discover -s tests -v
+
+# Chạy benchmark Phase 0 D4 (3 phong cách thật) chống lại GPU Worker đang chạy
+python workers/benchmark_d4_pilot.py --worker-url http://127.0.0.1:18770
 
 # Build kiểm tra TypeScript & Vite Frontend
 cd frontend && npm run build
