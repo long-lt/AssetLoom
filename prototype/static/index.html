@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AssetLoom Phase 0 — Web Pilot (MOCK OFFLINE)</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      background: #0b1220;
+    }
+    .badge-mock {
+      background: #7c2d12;
+      color: #fed7aa;
+      border: 1px solid #ea580c;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      gap: 16px;
+    }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+    }
+    .step {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+    }
+    .step.done { border-color: var(--ok); }
+    .step.active { border-color: var(--accent); }
+    .step small { display: block; color: var(--muted); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 16px;
+      color: var(--accent);
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      color: var(--muted);
+      margin: 8px 0 4px;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 14px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    button {
+      padding: 8px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0284c7;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.secondary { background: #334155; }
+    button.ok { background: #15803d; }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .alert {
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      display: none;
+    }
+    .alert.show { display: block; }
+    .alert.error { background: #450a0a; border: 1px solid var(--err); color: #fecaca; }
+    .alert.info { background: #082f49; border: 1px solid var(--accent); color: #bae6fd; }
+    .checker {
+      background-image:
+        linear-gradient(45deg, #334155 25%, transparent 25%),
+        linear-gradient(-45deg, #334155 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #334155 75%),
+        linear-gradient(-45deg, transparent 75%, #334155 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+      background-color: #1e293b;
+    }
+    .mask-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 240px;
+      padding: 20px;
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      user-select: none;
+      overflow: hidden;
+    }
+    .mask-stage img {
+      display: block;
+      max-width: 100%;
+      max-height: 320px;
+      width: auto;
+      height: auto;
+      image-rendering: pixelated;
+      cursor: crosshair;
+    }
+    #maskOverlay {
+      position: fixed;
+      border: 2px solid #f59e0b;
+      background: rgba(245, 158, 11, 0.25);
+      pointer-events: none;
+      display: none;
+      z-index: 20;
+    }
+    .compare {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .img-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+    }
+    .img-box img {
+      max-width: 100%;
+      max-height: 200px;
+      image-rendering: pixelated;
+    }
+    .meta {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+      margin-top: 6px;
+    }
+    a.dl {
+      display: inline-block;
+      padding: 8px 12px;
+      border-radius: 6px;
+      background: #15803d;
+      color: #fff;
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>AssetLoom Phase 0 — Web Pilot Local</strong>
+      <div class="meta">Chỉ chạy loopback offline · Dùng backend Python/Pillow từ prototype/core.py</div>
+    </div>
+    <span class="badge-mock">MOCK OFFLINE — KHÔNG PHẢI AI THẬT</span>
+  </header>
+
+  <div class="container">
+    <div id="alertBox" class="alert"></div>
+    <section id="realConcept" class="card" hidden>
+      <h2>Concept AI thật · Nháp chờ duyệt</h2>
+      <p>Ảnh từ PC, tách riêng khỏi luồng giả lập bên dưới. Chưa tách nền, chưa phải sprite.</p>
+      <img id="gpuConceptImage" alt="Concept nháp do RTX 3060 tạo" style="width:min(100%,360px);height:auto;" />
+      <div id="gpuConceptMeta" class="meta"></div>
+      <p><a class="dl" href="/api/real-draft.png" download="courier-sdxl-draft.png">Tải PNG gốc</a></p>
+    </section>
+
+    <div class="card">
+      <h2>0. Chọn Production Profile (đổi profile không lẫn phiên)</h2>
+      <div class="row" style="align-items:center;">
+        <select id="profileSelect" style="max-width:360px;"></select>
+        <div id="profileMeta" class="meta"></div>
+      </div>
+    </div>
+
+    <div class="steps">
+      <div id="st1" class="step active"><strong>1. Tạo nháp</strong><small id="st1Text">Chưa tạo</small></div>
+      <div id="st2" class="step"><strong>2. Khóa mẫu chuẩn</strong><small id="st2Text">Chưa khóa</small></div>
+      <div id="st3" class="step"><strong>3. Sửa vùng mask</strong><small id="st3Text">Chưa sửa</small></div>
+      <div id="st4" class="step"><strong>4. Pose &amp; duyệt riêng</strong><small id="st4Text">Chưa tạo</small></div>
+      <div id="st5" class="step"><strong>5. Xuất PNG &amp; Manifest</strong><small id="st5Text">Chưa xuất</small></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>1–2. Prompt → Nháp → Khóa Mẫu Chuẩn</h2>
+        <label for="draftPrompt">Prompt nhân vật</label>
+        <input id="draftPrompt" value="chien binh dung trung tinh nhin thang" />
+        <label for="draftSeed">Seed</label>
+        <input id="draftSeed" type="number" value="101" />
+        <div class="row">
+          <button id="btnCreateDraft">Tạo nháp (Draft)</button>
+          <button id="btnApproveMaster" class="ok" disabled>Khóa làm Mẫu Chuẩn (Approve)</button>
+        </div>
+        <div class="compare">
+          <div class="img-box checker">
+            <div class="meta">Nháp mới nhất (Draft)</div>
+            <img id="draftPreview" alt="Draft preview" style="display:none;" />
+            <div id="draftMeta" class="meta">—</div>
+          </div>
+          <div class="img-box checker">
+            <div class="meta">Mẫu chuẩn đã khóa (Approved)</div>
+            <img id="masterPreview" alt="Master preview" style="display:none;" />
+            <div id="masterMeta" class="meta">—</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Sửa vùng trong Mask (giữ nguyên ngoài mask)</h2>
+        <div class="meta">Kéo hình chữ nhật trực tiếp trên ảnh mẫu đã khóa (vùng đệm/letterbox ngoài ảnh không tạo mask).</div>
+        <div id="maskStage" class="mask-stage checker" style="margin-top:8px;">
+          <img id="maskImg" alt="Ảnh để chọn mask" style="display:none;" draggable="false" />
+          <span id="maskEmpty" class="meta">Hãy khóa Mẫu Chuẩn ở bước 2 trước.</span>
+        </div>
+        <div id="maskCoords" class="meta">Mask (pixel nguồn): chưa chọn</div>
+        <label for="editPrompt">Prompt sửa vùng</label>
+        <input id="editPrompt" value="doi mau giap nguc sang vang dong" />
+        <label for="editSeed">Seed sửa</label>
+        <input id="editSeed" type="number" value="202" />
+        <div class="row">
+          <button id="btnRunEdit" disabled>Sửa trong vùng Mask</button>
+          <button id="btnClearMask" class="secondary" disabled>Xóa chọn mask</button>
+        </div>
+        <div class="compare">
+          <div class="img-box checker">
+            <div class="meta">Trước (Master)</div>
+            <img id="beforePreview" alt="Before" style="display:none;" />
+          </div>
+          <div class="img-box checker">
+            <div class="meta">Sau (Edit Draft)</div>
+            <img id="afterPreview" alt="After" style="display:none;" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>4. Tạo Pose từ Mẫu Chuẩn &amp; Duyệt riêng</h2>
+        <label for="poseAction">Hành động (ActionTemplate)</label>
+        <select id="poseAction"></select>
+        <label for="posePrompt">Mô tả tư thế</label>
+        <input id="posePrompt" value="vung vu khi tan cong" />
+        <label for="poseSeed">Seed pose</label>
+        <input id="poseSeed" type="number" value="303" />
+        <div class="row">
+          <button id="btnCreatePose" disabled>Tạo Pose (Draft)</button>
+          <button id="btnApprovePose" class="ok" disabled>Duyệt Pose riêng (Approve)</button>
+        </div>
+        <div class="compare">
+          <div class="img-box checker">
+            <div class="meta">Pose Draft</div>
+            <img id="poseDraftPreview" alt="Pose draft" style="display:none;" />
+            <div id="poseDraftMeta" class="meta">—</div>
+          </div>
+          <div class="img-box checker">
+            <div class="meta">Pose Approved</div>
+            <img id="poseApprovedPreview" alt="Pose approved" style="display:none;" />
+            <div id="poseApprovedMeta" class="meta">—</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>5. Xuất PNG RGBA + Manifest JSON</h2>
+        <div class="meta">Chỉ bản đã duyệt (Approved) mới được xuất. Không ghi đè bản xuất cũ.</div>
+        <div class="row">
+          <button id="btnExportPose" class="ok" disabled>Xuất Pose đã duyệt</button>
+        </div>
+        <div id="exportResult" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="maskOverlay"></div>
+
+  <script>
+    const state = {
+      projectId: null,
+      profiles: [],
+      assets: [],
+      exports: [],
+      selectedMaskBox: null, // [x0, y0, x1, y1] in natural source pixels
+      dragging: false,
+      dragStartClient: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showAlert(msg, kind = "info") {
+      const box = $("alertBox");
+      box.textContent = msg;
+      box.className = "alert show " + kind;
+    }
+
+    function clearAlert() {
+      $("alertBox").className = "alert";
+    }
+
+    async function apiGet(url) {
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    async function apiPost(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    function latestAsset(kind, status) {
+      const list = state.assets.filter((a) => a.kind === kind && (!status || a.status === status));
+      return list.length ? list[list.length - 1] : null;
+    }
+
+    function setImg(elId, asset) {
+      const img = $(elId);
+      if (asset) {
+        img.src = "/api/assets/" + encodeURIComponent(asset.asset_id) + "/image";
+        img.style.display = "inline-block";
+      } else {
+        img.removeAttribute("src");
+        img.style.display = "none";
+      }
+    }
+
+    function clearMaskSelection() {
+      state.selectedMaskBox = null;
+      $("maskOverlay").style.display = "none";
+      $("maskCoords").textContent = "Mask (pixel nguồn): chưa chọn";
+      updateButtons();
+    }
+
+    function updateButtons() {
+      const masterDraft = latestAsset("character_master", "draft");
+      const masterApproved = latestAsset("character_master", "approved");
+      const editDraft = latestAsset("edit", "draft");
+      const poseDraft = latestAsset("pose", "draft");
+      const poseApproved = latestAsset("pose", "approved");
+      const lastExport = state.exports.length ? state.exports[state.exports.length - 1] : null;
+
+      $("btnApproveMaster").disabled = !masterDraft;
+      $("btnRunEdit").disabled = !(masterApproved && state.selectedMaskBox);
+      $("btnClearMask").disabled = !state.selectedMaskBox;
+      $("btnCreatePose").disabled = !masterApproved;
+      $("btnApprovePose").disabled = !poseDraft;
+      $("btnExportPose").disabled = !poseApproved;
+
+      $("st1").className = "step " + (masterDraft ? "done" : "active");
+      $("st1Text").textContent = masterDraft ? masterDraft.asset_id : "Chưa tạo";
+      $("st2").className = "step " + (masterApproved ? "done" : (masterDraft ? "active" : ""));
+      $("st2Text").textContent = masterApproved ? ("rev " + masterApproved.master_rev + " · " + masterApproved.master_sha256.slice(0, 10)) : "Chưa khóa";
+      $("st3").className = "step " + (editDraft ? "done" : (masterApproved ? "active" : ""));
+      $("st3Text").textContent = editDraft ? editDraft.asset_id : "Chưa sửa";
+      $("st4").className = "step " + (poseApproved ? "done" : (masterApproved ? "active" : ""));
+      $("st4Text").textContent = poseApproved ? poseApproved.asset_id : (poseDraft ? "Đang chờ duyệt" : "Chưa tạo");
+      $("st5").className = "step " + (lastExport ? "done" : (poseApproved ? "active" : ""));
+      $("st5Text").textContent = lastExport ? lastExport.export_id : "Chưa xuất";
+    }
+
+    function renderState() {
+      const profile = state.profiles.find((p) => p.project_id === state.projectId);
+      if (profile) {
+        $("profileMeta").textContent =
+          `Phong cách: ${profile.style_name} · Engine: ${profile.target_engine} · Ô: ${profile.cell_size}px · FPS: ${profile.fps} · Roster dự kiến: ${profile.expected_roster_size}`;
+        const actSel = $("poseAction");
+        const prevAct = actSel.value;
+        actSel.innerHTML = "";
+        profile.actions.forEach((a) => {
+          const opt = document.createElement("option");
+          opt.value = a;
+          opt.textContent = a;
+          actSel.appendChild(opt);
+        });
+        if (profile.actions.includes(prevAct)) actSel.value = prevAct;
+      }
+
+      const masterDraft = latestAsset("character_master", "draft");
+      const masterApproved = latestAsset("character_master", "approved");
+      const editDraft = latestAsset("edit", "draft");
+      const poseDraft = latestAsset("pose", "draft");
+      const poseApproved = latestAsset("pose", "approved");
+
+      setImg("draftPreview", masterDraft);
+      $("draftMeta").textContent = masterDraft
+        ? `${masterDraft.asset_id} (${masterDraft.width}x${masterDraft.height})`
+        : "—";
+
+      setImg("masterPreview", masterApproved);
+      $("masterMeta").textContent = masterApproved
+        ? `${masterApproved.asset_id} · rev=${masterApproved.master_rev} · sha=${masterApproved.master_sha256.slice(0, 12)}`
+        : "—";
+
+      const maskImg = $("maskImg");
+      if (masterApproved) {
+        maskImg.src = "/api/assets/" + encodeURIComponent(masterApproved.asset_id) + "/image";
+        maskImg.style.display = "block";
+        $("maskEmpty").style.display = "none";
+      } else {
+        maskImg.removeAttribute("src");
+        maskImg.style.display = "none";
+        $("maskEmpty").style.display = "inline";
+      }
+
+      setImg("beforePreview", masterApproved);
+      setImg("afterPreview", editDraft);
+
+      setImg("poseDraftPreview", poseDraft);
+      $("poseDraftMeta").textContent = poseDraft
+        ? `${poseDraft.asset_id} · master_sha=${poseDraft.master_sha256.slice(0, 12)}`
+        : "—";
+
+      setImg("poseApprovedPreview", poseApproved);
+      $("poseApprovedMeta").textContent = poseApproved
+        ? `${poseApproved.asset_id} · master_rev=${poseApproved.master_rev} · master_sha=${poseApproved.master_sha256.slice(0, 12)}`
+        : "—";
+
+      const expBox = $("exportResult");
+      if (state.exports.length) {
+        const ex = state.exports[state.exports.length - 1];
+        const sp = ex.manifest.sprite;
+        expBox.innerHTML = `
+          <div class="row">
+            <a class="dl" href="${ex.png_url}" download>Tải PNG RGBA (${sp.width}x${sp.height})</a>
+            <a class="dl" href="${ex.manifest_url}" download>Tải Manifest JSON</a>
+          </div>
+          <div class="meta">
+            export_id: ${ex.export_id}<br/>
+            pivot: (${sp.pivot.x}, ${sp.pivot.y}) · mode: ${sp.mode}<br/>
+            file_sha256: ${sp.file_sha256}<br/>
+            master_sha256: ${ex.manifest.master_sha256}
+          </div>
+        `;
+      } else {
+        expBox.innerHTML = `<div class="meta">Chưa có gói xuất cho profile này.</div>`;
+      }
+
+      updateButtons();
+    }
+
+    async function loadState(projectId) {
+      clearAlert();
+      const q = projectId ? ("?project_id=" + encodeURIComponent(projectId)) : "";
+      const data = await apiGet("/api/state" + q);
+      state.profiles = data.profiles;
+      state.projectId = data.project_id;
+      state.assets = data.assets;
+      state.exports = data.exports;
+
+      const sel = $("profileSelect");
+      if (!sel.options.length) {
+        state.profiles.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.project_id;
+          opt.textContent = `${p.project_id} — ${p.style_name} (${p.cell_size}px, ${p.target_engine})`;
+          sel.appendChild(opt);
+        });
+      }
+      sel.value = state.projectId;
+      clearMaskSelection();
+      renderState();
+    }
+
+    // --- Mask selection strictly mapped to rendered image rect (no container/DPR/letterbox) ---
+    function getRenderedImageRect(img) {
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height || !img.naturalWidth || !img.naturalHeight) return null;
+      return rect;
+    }
+
+    function clientToSourcePixel(clientX, clientY, img, rect) {
+      const clampedX = Math.max(rect.left, Math.min(rect.right, clientX));
+      const clampedY = Math.max(rect.top, Math.min(rect.bottom, clientY));
+      const sx = Math.round(((clampedX - rect.left) / rect.width) * img.naturalWidth);
+      const sy = Math.round(((clampedY - rect.top) / rect.height) * img.naturalHeight);
+      return [
+        Math.max(0, Math.min(img.naturalWidth, sx)),
+        Math.max(0, Math.min(img.naturalHeight, sy)),
+      ];
+    }
+
+    function updateOverlayRect(x1, y1, x2, y2) {
+      const ov = $("maskOverlay");
+      ov.style.left = Math.min(x1, x2) + "px";
+      ov.style.top = Math.min(y1, y2) + "px";
+      ov.style.width = Math.abs(x2 - x1) + "px";
+      ov.style.height = Math.abs(y2 - y1) + "px";
+      ov.style.display = "block";
+    }
+
+    $("maskStage").addEventListener("pointerdown", (e) => {
+      const img = $("maskImg");
+      if (img.style.display === "none") return;
+      const rect = getRenderedImageRect(img);
+      if (!rect) return;
+      // Ignore clicks in padding / letterbox outside rendered image rect
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+        return;
+      }
+      state.dragging = true;
+      state.dragStartClient = { x: e.clientX, y: e.clientY };
+      updateOverlayRect(e.clientX, e.clientY, e.clientX, e.clientY);
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!state.dragging) return;
+      const img = $("maskImg");
+      const rect = getRenderedImageRect(img);
+      if (!rect) return;
+      const cx = Math.max(rect.left, Math.min(rect.right, e.clientX));
+      const cy = Math.max(rect.top, Math.min(rect.bottom, e.clientY));
+      updateOverlayRect(state.dragStartClient.x, state.dragStartClient.y, cx, cy);
+    });
+
+    window.addEventListener("pointerup", (e) => {
+      if (!state.dragging) return;
+      state.dragging = false;
+      const img = $("maskImg");
+      const rect = getRenderedImageRect(img);
+      if (!rect) return;
+      const [sx0, sy0] = clientToSourcePixel(state.dragStartClient.x, state.dragStartClient.y, img, rect);
+      const [sx1, sy1] = clientToSourcePixel(e.clientX, e.clientY, img, rect);
+      const x0 = Math.min(sx0, sx1);
+      const y0 = Math.min(sy0, sy1);
+      const x1 = Math.max(sx0, sx1);
+      const y1 = Math.max(sy0, sy1);
+      if (x1 - x0 < 2 || y1 - y0 < 2) {
+        clearMaskSelection();
+        return;
+      }
+      state.selectedMaskBox = [x0, y0, x1, y1];
+      $("maskCoords").textContent = `Mask (pixel nguồn): [${x0}, ${y0}, ${x1}, ${y1}] trên ảnh ${img.naturalWidth}x${img.naturalHeight}`;
+      updateButtons();
+    });
+
+    // --- Event bindings ---
+    $("profileSelect").addEventListener("change", (e) => loadState(e.target.value));
+
+    $("btnCreateDraft").addEventListener("click", async () => {
+      try {
+        clearAlert();
+        await apiPost("/api/draft", {
+          project_id: state.projectId,
+          prompt: $("draftPrompt").value,
+          seed: Number($("draftSeed").value || 1),
+        });
+        await loadState(state.projectId);
+        showAlert("Đã tạo bản nháp (Draft) mock offline.", "info");
+      } catch (err) { showAlert(err.message, "error"); }
+    });
+
+    $("btnApproveMaster").addEventListener("click", async () => {
+      try {
+        clearAlert();
+        const draft = latestAsset("character_master", "draft");
+        await apiPost("/api/approve", { asset_id: draft.asset_id });
+        await loadState(state.projectId);
+        showAlert("Đã khóa Mẫu Chuẩn (Approved) bất biến.", "info");
+      } catch (err) { showAlert(err.message, "error"); }
+    });
+
+    $("btnClearMask").addEventListener("click", clearMaskSelection);
+
+    $("btnRunEdit").addEventListener("click", async () => {
+      try {
+        clearAlert();
+        const master = latestAsset("character_master", "approved");
+        await apiPost("/api/edit", {
+          source_asset_id: master.asset_id,
+          mask_box: state.selectedMaskBox,
+          prompt: $("editPrompt").value,
+          seed: Number($("editSeed").value || 2),
+        });
+        await loadState(state.projectId);
+        showAlert("Đã sửa vùng trong mask (giữ nguyên 100% pixel ngoài mask).", "info");
+      } catch (err) { showAlert(err.message, "error"); }
+    });
+
+    $("btnCreatePose").addEventListener("click", async () => {
+      try {
+        clearAlert();
+        const master = latestAsset("character_master", "approved");
+        const editDraft = latestAsset("edit", "draft");
+        await apiPost("/api/pose", {
+          master_asset_id: master.asset_id,
+          action: $("poseAction").value,
+          prompt: $("posePrompt").value,
+          seed: Number($("poseSeed").value || 3),
+          prev_frame_id: editDraft ? editDraft.asset_id : null,
+        });
+        await loadState(state.projectId);
+        showAlert("Đã tạo Pose Draft gắn đúng Mẫu Chuẩn bất biến.", "info");
+      } catch (err) { showAlert(err.message, "error"); }
+    });
+
+    $("btnApprovePose").addEventListener("click", async () => {
+      try {
+        clearAlert();
+        const poseDraft = latestAsset("pose", "draft");
+        await apiPost("/api/approve", { asset_id: poseDraft.asset_id });
+        await loadState(state.projectId);
+        showAlert("Đã duyệt Pose riêng (Approved).", "info");
+      } catch (err) { showAlert(err.message, "error"); }
+    });
+
+    $("btnExportPose").addEventListener("click", async () => {
+      try {
+        clearAlert();
+        const poseApproved = latestAsset("pose", "approved");
+        await apiPost("/api/export", { asset_id: poseApproved.asset_id });
+        await loadState(state.projectId);
+        showAlert("Đã xuất PNG RGBA + Manifest JSON.", "info");
+      } catch (err) { showAlert(err.message, "error"); }
+    });
+
+    apiGet("/api/real-draft").then((draft) => {
+      $("gpuConceptImage").src = "/api/real-draft.png";
+      $("gpuConceptMeta").textContent = `${draft.model} · ${draft.device} · ${draft.width}×${draft.height} · seed ${draft.seed}`;
+      $("realConcept").hidden = false;
+    }).catch(() => {}); // no GPU draft in the default offline pilot
+    loadState(null).catch((err) => showAlert(err.message, "error"));
+  </script>
+</body>
+</html>
