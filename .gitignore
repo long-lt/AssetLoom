@@ -1,0 +1,16 @@
+.local-reference/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+.env
+.gpu-pilot/
+.hf-pilot/
+real-pilot-*/
+gpu-draft-preview/
+.matte-pilot/
+.matte-model/
+courier-pose-pilot-*/
+exports/
+.DS_Store
+
