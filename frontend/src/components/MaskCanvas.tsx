@@ -36,6 +36,8 @@ export function MaskCanvas({
   const [tool, setTool] = useState<"brush" | "rect">("brush");
   const [brushSize, setBrushSize] = useState(24);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [redoStack, setRedoStack] = useState<Stroke[]>([]);
+  const [zoom, setZoom] = useState(1);
   const [rect, setRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
   const rectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -54,6 +56,8 @@ export function MaskCanvas({
     strokesRef.current = [];
     rectRef.current = null;
     setStrokes([]);
+    setRedoStack([]);
+    setZoom(1);
     setRect(null);
     onMaskChange({ mode: tool, maskBox: null, maskB64: null });
   }, [imageUrl]);
@@ -63,10 +67,12 @@ export function MaskCanvas({
     imageWidth > 0 && imageHeight > 0
       ? Math.min(STAGE_SIZE / imageWidth, STAGE_SIZE / imageHeight)
       : 1;
-  const stageW = imageWidth > 0 ? Math.max(1, Math.round(imageWidth * fitScale)) : STAGE_SIZE;
-  const stageH = imageHeight > 0 ? Math.max(1, Math.round(imageHeight * fitScale)) : STAGE_SIZE;
-  const scaleX = imageWidth > 0 ? imageWidth / stageW : 1;
-  const scaleY = imageHeight > 0 ? imageHeight / stageH : 1;
+  const baseStageW = imageWidth > 0 ? Math.max(1, Math.round(imageWidth * fitScale)) : STAGE_SIZE;
+  const baseStageH = imageHeight > 0 ? Math.max(1, Math.round(imageHeight * fitScale)) : STAGE_SIZE;
+  const stageW = Math.max(1, Math.round(baseStageW * zoom));
+  const stageH = Math.max(1, Math.round(baseStageH * zoom));
+  const scaleX = imageWidth > 0 ? imageWidth / baseStageW : 1;
+  const scaleY = imageHeight > 0 ? imageHeight / baseStageH : 1;
 
   function exportBrushMask(nextStrokes: Stroke[]): string | null {
     if (!nextStrokes.length || imageWidth <= 0 || imageHeight <= 0) return null;
@@ -93,14 +99,21 @@ export function MaskCanvas({
     return canvas.toDataURL("image/png").split(",")[1] || null;
   }
 
-  function handlePointerDown(e: Konva.KonvaEventObject<MouseEvent>) {
+  function getLogicalPointer(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>): { x: number; y: number } | null {
     const pos = e.target.getStage()?.getPointerPosition();
+    if (!pos) return null;
+    return { x: pos.x / zoom, y: pos.y / zoom };
+  }
+
+  function handlePointerDown(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
+    const pos = getLogicalPointer(e);
     if (!pos || !imgEl) return;
     drawingRef.current = true;
     if (tool === "brush") {
       const next = [...strokesRef.current, { points: [pos.x, pos.y, pos.x + 0.1, pos.y + 0.1], size: brushSize }];
       strokesRef.current = next;
       setStrokes(next);
+      setRedoStack([]);
     } else {
       startRef.current = pos;
       const initialRect = { x: pos.x, y: pos.y, w: 0, h: 0 };
@@ -109,9 +122,9 @@ export function MaskCanvas({
     }
   }
 
-  function handlePointerMove(e: Konva.KonvaEventObject<MouseEvent>) {
+  function handlePointerMove(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
     if (!drawingRef.current) return;
-    const pos = e.target.getStage()?.getPointerPosition();
+    const pos = getLogicalPointer(e);
     if (!pos) return;
     if (tool === "brush") {
       const prev = strokesRef.current;
@@ -147,10 +160,31 @@ export function MaskCanvas({
     }
   }
 
+  function undoStroke() {
+    if (tool !== "brush" || strokesRef.current.length === 0) return;
+    const popped = strokesRef.current[strokesRef.current.length - 1];
+    const next = strokesRef.current.slice(0, -1);
+    strokesRef.current = next;
+    setStrokes(next);
+    setRedoStack((prev) => [...prev, popped]);
+    onMaskChange({ mode: "brush", maskBox: null, maskB64: exportBrushMask(next) });
+  }
+
+  function redoStroke() {
+    if (tool !== "brush" || redoStack.length === 0) return;
+    const restored = redoStack[redoStack.length - 1];
+    const next = [...strokesRef.current, restored];
+    strokesRef.current = next;
+    setStrokes(next);
+    setRedoStack((prev) => prev.slice(0, -1));
+    onMaskChange({ mode: "brush", maskBox: null, maskB64: exportBrushMask(next) });
+  }
+
   function clearMask() {
     strokesRef.current = [];
     rectRef.current = null;
     setStrokes([]);
+    setRedoStack([]);
     setRect(null);
     onMaskChange({ mode: tool, maskBox: null, maskB64: null });
   }
@@ -210,6 +244,45 @@ export function MaskCanvas({
           </label>
           <button
             type="button"
+            disabled={tool !== "brush" || strokes.length === 0}
+            onClick={undoStroke}
+            className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+          >
+            Hoàn tác
+          </button>
+          <button
+            type="button"
+            disabled={tool !== "brush" || redoStack.length === 0}
+            onClick={redoStroke}
+            className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+          >
+            Làm lại
+          </button>
+          <div className="flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+              className="px-1 text-slate-300 hover:text-white"
+            >
+              -
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(1)}
+              className="font-mono text-[11px] text-slate-300"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
+              className="px-1 text-slate-300 hover:text-white"
+            >
+              +
+            </button>
+          </div>
+          <button
+            type="button"
             onClick={clearMask}
             className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
           >
@@ -218,7 +291,7 @@ export function MaskCanvas({
         </div>
       </div>
 
-      <div className="flex justify-center rounded-lg border border-slate-800 bg-slate-950 p-2">
+      <div className="flex max-h-[420px] justify-center overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2">
         {!imageUrl ? (
           <div className="flex h-[384px] w-[384px] items-center justify-center text-xs text-slate-500">
             Chọn hoặc nhập một ảnh Asset để vẽ mask sửa vùng
@@ -227,14 +300,19 @@ export function MaskCanvas({
           <Stage
             width={stageW}
             height={stageH}
+            scaleX={zoom}
+            scaleY={zoom}
             onMouseDown={handlePointerDown}
             onMouseMove={handlePointerMove}
             onMouseUp={handlePointerUp}
             onMouseLeave={handlePointerUp}
+            onTouchStart={handlePointerDown}
+            onTouchMove={handlePointerMove}
+            onTouchEnd={handlePointerUp}
             className="cursor-crosshair"
           >
             <Layer>
-              {imgEl && <KonvaImage image={imgEl} width={stageW} height={stageH} />}
+              {imgEl && <KonvaImage image={imgEl} width={baseStageW} height={baseStageH} />}
             </Layer>
             <Layer>
               {strokes.map((s, idx) => (

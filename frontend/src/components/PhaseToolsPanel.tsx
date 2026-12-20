@@ -7,6 +7,7 @@ import {
   ProductionPlan,
   QAReport,
 } from "../api";
+import type { MaskSelection } from "./MaskCanvas";
 
 interface Props {
   projectId: string;
@@ -15,6 +16,8 @@ interface Props {
   exportsList: ExportRecord[];
   characters: CharacterBible[];
   plan: ProductionPlan | null;
+  maskSel: MaskSelection;
+  featherPx: number;
   onRefresh: () => void;
   onNotify: (kind: "info" | "error", text: string) => void;
 }
@@ -26,6 +29,8 @@ export function PhaseToolsPanel({
   exportsList,
   characters,
   plan,
+  maskSel,
+  featherPx,
   onRefresh,
   onNotify,
 }: Props) {
@@ -38,7 +43,13 @@ export function PhaseToolsPanel({
 
   const [vfxSkill, setVfxSkill] = useState("Nam Quốc Sơn Hà");
   const [vfxMotif, setVfxMotif] = useState("wave");
-  const [sliceMargin, setSliceMargin] = useState(16);
+  const [sliceLeft, setSliceLeft] = useState(16);
+  const [sliceRight, setSliceRight] = useState(16);
+  const [sliceTop, setSliceTop] = useState(16);
+  const [sliceBottom, setSliceBottom] = useState(16);
+  const [srcHex, setSrcHex] = useState("#2B4C7E");
+  const [dstHex, setDstHex] = useState("#8C2D19");
+  const [recolorTol, setRecolorTol] = useState(65);
   const [phaseOutput, setPhaseOutput] = useState<string>("");
   const [phaseLinks, setPhaseLinks] = useState<Array<{ label: string; url: string }>>([]);
 
@@ -133,14 +144,32 @@ export function PhaseToolsPanel({
     }
   }
 
+  async function handleRecolor() {
+    if (!selectedAsset) return;
+    try {
+      const created = await api.recolorAsset(selectedAsset.asset_id, {
+        source_hex: srcHex,
+        target_hex: dstHex,
+        tolerance: recolorTol,
+        mask_box: maskSel.maskBox,
+        mask_b64: maskSel.maskB64,
+        feather_px: featherPx,
+      });
+      onRefresh();
+      onNotify("info", `Đã đổi màu bằng code -> tạo nháp ${created.asset_id} (${srcHex} → ${dstHex}).`);
+    } catch (err) {
+      onNotify("error", (err as Error).message);
+    }
+  }
+
   async function handleNineSlice() {
     if (!selectedAsset) return;
     try {
       const res = await api.sliceNine(selectedAsset.asset_id, {
-        left: sliceMargin,
-        right: sliceMargin,
-        top: sliceMargin,
-        bottom: sliceMargin,
+        left: sliceLeft,
+        right: sliceRight,
+        top: sliceTop,
+        bottom: sliceBottom,
       });
       setPhaseOutput(JSON.stringify(res.manifest, null, 2));
       setPhaseLinks([
@@ -261,6 +290,51 @@ export function PhaseToolsPanel({
               )}
             </div>
           )}
+
+          <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+            <div className="font-semibold text-slate-100">
+              Đổi màu bằng code (CPU Palette Swap · tôn trọng Mask nếu có)
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1 text-slate-300">
+                Màu gốc
+                <input
+                  type="color"
+                  value={srcHex}
+                  onChange={(e) => setSrcHex(e.target.value)}
+                  className="h-6 w-8 rounded border border-slate-700 bg-slate-950"
+                />
+              </label>
+              <label className="flex items-center gap-1 text-slate-300">
+                Màu đích
+                <input
+                  type="color"
+                  value={dstHex}
+                  onChange={(e) => setDstHex(e.target.value)}
+                  className="h-6 w-8 rounded border border-slate-700 bg-slate-950"
+                />
+              </label>
+              <label className="flex items-center gap-1 text-slate-300">
+                Dung sai
+                <input
+                  type="number"
+                  min={5}
+                  max={250}
+                  value={recolorTol}
+                  onChange={(e) => setRecolorTol(Number(e.target.value))}
+                  className="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={!selectedAsset}
+                onClick={handleRecolor}
+                className="rounded-lg bg-cyan-600 px-2.5 py-1 font-medium text-white hover:bg-cyan-500 disabled:opacity-40"
+              >
+                Đổi màu tạo bản nháp
+              </button>
+            </div>
+          </div>
         </section>
       </div>
 
@@ -303,18 +377,28 @@ export function PhaseToolsPanel({
             Tạo VFX Overlay
           </button>
 
-          <label className="flex items-center gap-1 text-slate-300">
-            Lề 9-slice
-            <input
-              type="number"
-              value={sliceMargin}
-              onChange={(e) => setSliceMargin(Number(e.target.value))}
-              className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1"
-            />
-          </label>
+          <div className="flex flex-wrap items-center gap-1.5 text-slate-300">
+            <span>Lề 9-slice (L/R/T/B):</span>
+            {[
+              { label: "L", val: sliceLeft, set: setSliceLeft },
+              { label: "R", val: sliceRight, set: setSliceRight },
+              { label: "T", val: sliceTop, set: setSliceTop },
+              { label: "B", val: sliceBottom, set: setSliceBottom },
+            ].map((m) => (
+              <input
+                key={m.label}
+                type="number"
+                min={0}
+                title={m.label}
+                value={m.val}
+                onChange={(e) => m.set(Number(e.target.value))}
+                className="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-center"
+              />
+            ))}
+          </div>
           <button
             type="button"
-            disabled={!selectedAsset}
+            disabled={!selectedAsset || selectedAsset.status !== "approved"}
             onClick={handleNineSlice}
             className="rounded-lg bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-500 disabled:opacity-40"
           >

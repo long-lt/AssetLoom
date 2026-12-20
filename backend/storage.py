@@ -482,6 +482,22 @@ class AssetLoomStore:
                 rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
         return [self._row_to_job(r) for r in rows]
 
+    def mark_interrupted_jobs_failed(self) -> int:
+        """Mark any leftover queued/running jobs from a prior server run as failed."""
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    error_message = COALESCE(error_message, 'Server restarted before job completed'),
+                    updated_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (now,),
+            )
+            return int(cur.rowcount)
+
     # --- Exports ---
 
     def export_approved_asset(

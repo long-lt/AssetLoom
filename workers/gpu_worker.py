@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import asdict
+import gc
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,6 +101,41 @@ def apply_mask_composite(
     )
 
 
+def is_flux_model(model_id: str) -> bool:
+    """Return True if model_id refers to a FLUX diffusion family checkpoint."""
+    return "flux" in model_id.lower()
+
+
+def build_concept_kwargs(
+    *,
+    model_id: str,
+    prompt: str,
+    negative_prompt: str,
+    width: int,
+    height: int,
+    steps: int,
+    guidance_scale: Optional[float],
+    generator: Any,
+) -> Dict[str, Any]:
+    """Build model-family-safe inference kwargs (handles FLUX schnell vs SDXL/SD1.5)."""
+    kwargs: Dict[str, Any] = {
+        "prompt": prompt,
+        "width": width,
+        "height": height,
+        "num_inference_steps": steps,
+        "generator": generator,
+    }
+    if is_flux_model(model_id):
+        # FLUX.1-schnell is timestep-distilled (guidance_scale=0.0, no negative_prompt)
+        default_cfg = 0.0 if "schnell" in model_id.lower() else 3.5
+        kwargs["guidance_scale"] = default_cfg if guidance_scale is None else float(guidance_scale)
+    else:
+        kwargs["guidance_scale"] = 5.5 if guidance_scale is None else float(guidance_scale)
+        if negative_prompt:
+            kwargs["negative_prompt"] = negative_prompt
+    return kwargs
+
+
 class DiffusersEngine:
     """Lazy pipeline loader driven by prototype.hardware_advisor recommendations."""
 
@@ -162,6 +198,23 @@ class DiffusersEngine:
             except Exception:
                 pass
 
+    def _release_pipeline(self) -> None:
+        """Unload cached pipeline and release GPU/MPS memory before loading another."""
+        if self._pipeline is None:
+            return
+        self._pipeline = None
+        self._loaded_key = None
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+
     def _load_pipeline(self, task: str, plan: Dict[str, Any]) -> Tuple[Any, float]:
         rt = check_ai_runtime()
         if not rt["runtime_ready"]:
@@ -181,6 +234,8 @@ class DiffusersEngine:
         key = (task, plan["model_id"], plan["precision"])
         if self._pipeline is not None and self._loaded_key == key:
             return self._pipeline, 0.0
+        # Free previous pipeline before loading a different task/model to avoid OOM on 8-12GB GPUs
+        self._release_pipeline()
 
         dtype = torch.float32
         kwargs: Dict[str, Any] = {"use_safetensors": True}
@@ -240,7 +295,7 @@ class DiffusersEngine:
         width: Optional[int] = None,
         height: Optional[int] = None,
         steps: Optional[int] = None,
-        guidance_scale: float = 5.5,
+        guidance_scale: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             plan = self.resolve_plan(style, model_id=model_id, width=width, height=height, steps=steps)
@@ -250,17 +305,19 @@ class DiffusersEngine:
             if plan["backend"] in {"cuda", "rocm"} and torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
             gen = torch.Generator(device="cpu").manual_seed(int(seed))
+            call_kwargs = build_concept_kwargs(
+                model_id=plan["model_id"],
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                width=plan["width"],
+                height=plan["height"],
+                steps=plan["steps"],
+                guidance_scale=guidance_scale,
+                generator=gen,
+            )
             t0 = time.perf_counter()
             with torch.inference_mode():
-                img = pipe(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt or None,
-                    width=plan["width"],
-                    height=plan["height"],
-                    num_inference_steps=plan["steps"],
-                    guidance_scale=guidance_scale,
-                    generator=gen,
-                ).images[0].convert("RGBA")
+                img = pipe(**call_kwargs).images[0].convert("RGBA")
             if plan["backend"] in {"cuda", "rocm"} and torch.cuda.is_available():
                 torch.cuda.synchronize()
                 peak_mib = round(torch.cuda.max_memory_allocated() / 1048576, 1)
@@ -311,16 +368,18 @@ class DiffusersEngine:
 
             mask, _ = build_mask(orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px)
             gen = torch.Generator(device="cpu").manual_seed(int(seed))
+            inpaint_kwargs: Dict[str, Any] = {
+                "prompt": prompt,
+                "image": orig,
+                "mask_image": mask,
+                "num_inference_steps": plan["steps"],
+                "generator": gen,
+            }
+            if not is_flux_model(plan["model_id"]) and negative_prompt:
+                inpaint_kwargs["negative_prompt"] = negative_prompt
             t0 = time.perf_counter()
             with torch.inference_mode():
-                edited = pipe(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt or None,
-                    image=orig,
-                    mask_image=mask,
-                    num_inference_steps=plan["steps"],
-                    generator=gen,
-                ).images[0]
+                edited = pipe(**inpaint_kwargs).images[0]
             gen_s = round(time.perf_counter() - t0, 2)
             raw_buf = io.BytesIO()
             edited.save(raw_buf, format="PNG")
@@ -358,25 +417,35 @@ class DiffusersEngine:
         strength: float = 0.55,
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
+        reference_frame_png: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             master = Image.open(io.BytesIO(master_png)).convert("RGB")
+            init_img = master
+            if reference_frame_png is not None:
+                # Per SPEC_V3 2.3: master remains source of truth; previous frame is a light 25% motion cue
+                ref_im = Image.open(io.BytesIO(reference_frame_png)).convert("RGB")
+                if ref_im.size != master.size:
+                    ref_im = ref_im.resize(master.size, Image.Resampling.LANCZOS)
+                init_img = Image.blend(master, ref_im, alpha=0.25)
             plan = self.resolve_plan(style, model_id=model_id, width=master.width, height=master.height, steps=steps)
             pipe, load_s = self._load_pipeline("pose", plan)
             import torch  # type: ignore
 
             gen = torch.Generator(device="cpu").manual_seed(int(seed))
             pose_prompt = f"{prompt}, action pose: {action}, keep exact character identity and outfit"
+            pose_kwargs: Dict[str, Any] = {
+                "prompt": pose_prompt,
+                "image": init_img,
+                "strength": float(strength),
+                "num_inference_steps": plan["steps"],
+                "generator": gen,
+            }
+            if not is_flux_model(plan["model_id"]) and negative_prompt:
+                pose_kwargs["negative_prompt"] = negative_prompt
             t0 = time.perf_counter()
             with torch.inference_mode():
-                img = pipe(
-                    prompt=pose_prompt,
-                    negative_prompt=negative_prompt or None,
-                    image=master,
-                    strength=float(strength),
-                    num_inference_steps=plan["steps"],
-                    generator=gen,
-                ).images[0].convert("RGBA")
+                img = pipe(**pose_kwargs).images[0].convert("RGBA")
             gen_s = round(time.perf_counter() - t0, 2)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
@@ -387,6 +456,7 @@ class DiffusersEngine:
                 "precision": plan["precision"],
                 "device": self.hw.gpu_name or self.hw.cpu_name,
                 "action": action,
+                "used_reference_frame": reference_frame_png is not None,
                 "width": img.width,
                 "height": img.height,
                 "steps": plan["steps"],
@@ -474,7 +544,7 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     width=body.get("width"),
                     height=body.get("height"),
                     steps=body.get("steps"),
-                    guidance_scale=float(body.get("guidance_scale", 5.5)),
+                    guidance_scale=float(body["guidance_scale"]) if body.get("guidance_scale") is not None else None,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
@@ -517,6 +587,8 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                 master_b64 = body.get("master_image_b64")
                 if not prompt or not action or not isinstance(master_b64, str) or not master_b64:
                     raise ValueError("prompt, action, and master_image_b64 are required")
+                ref_b64 = body.get("reference_frame_b64")
+                ref_png = base64.b64decode(ref_b64) if isinstance(ref_b64, str) and ref_b64 else None
                 res = self.server.engine.generate_pose(
                     master_png=base64.b64decode(master_b64),
                     action=action,
@@ -527,6 +599,7 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     strength=float(body.get("strength", 0.55)),
                     model_id=body.get("model_id"),
                     steps=body.get("steps"),
+                    reference_frame_png=ref_png,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

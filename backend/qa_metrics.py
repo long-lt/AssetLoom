@@ -29,7 +29,40 @@ def _hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
-def _compute_silhouette_iou(a: np.ndarray, b: np.ndarray) -> float:
+def _align_mask_to_anchor(mask: np.ndarray, pivot: Tuple[float, float]) -> np.ndarray:
+    """Shift foreground silhouette so its bottom-center aligns to target pivot (SPEC_V3 2.4)."""
+    h, w = mask.shape
+    ys, xs = np.where(mask)
+    if ys.size == 0:
+        return mask
+    cur_cx = int(round((int(xs.min()) + int(xs.max())) / 2.0))
+    cur_bottom = int(ys.max())
+    target_cx = int(round(pivot[0] * (w - 1)))
+    target_bottom = int(round(pivot[1] * (h - 1)))
+    dx = target_cx - cur_cx
+    dy = target_bottom - cur_bottom
+    if dx == 0 and dy == 0:
+        return mask
+
+    shifted = np.zeros_like(mask)
+    src_y0 = max(0, -dy)
+    src_y1 = min(h, h - dy)
+    src_x0 = max(0, -dx)
+    src_x1 = min(w, w - dx)
+    dst_y0 = max(0, dy)
+    dst_y1 = dst_y0 + (src_y1 - src_y0)
+    dst_x0 = max(0, dx)
+    dst_x1 = dst_x0 + (src_x1 - src_x0)
+    if src_y1 > src_y0 and src_x1 > src_x0:
+        shifted[dst_y0:dst_y1, dst_x0:dst_x1] = mask[src_y0:src_y1, src_x0:src_x1]
+    return shifted
+
+
+def _compute_silhouette_iou(
+    a: np.ndarray,
+    b: np.ndarray,
+    pivot: Tuple[float, float] = (0.5, 0.9375),
+) -> float:
     mask_a = a[:, :, 3] > 16
     mask_b = b[:, :, 3] > 16
     if mask_a.shape != mask_b.shape:
@@ -37,8 +70,10 @@ def _compute_silhouette_iou(a: np.ndarray, b: np.ndarray) -> float:
             (mask_a.shape[1], mask_a.shape[0]), Image.Resampling.NEAREST
         )
         mask_b = np.asarray(im_b) > 127
-    inter = int(np.logical_and(mask_a, mask_b).sum())
-    union = int(np.logical_or(mask_a, mask_b).sum())
+    aligned_a = _align_mask_to_anchor(mask_a, pivot)
+    aligned_b = _align_mask_to_anchor(mask_b, pivot)
+    inter = int(np.logical_and(aligned_a, aligned_b).sum())
+    union = int(np.logical_or(aligned_a, aligned_b).sum())
     return round(inter / union, 4) if union > 0 else 0.0
 
 
@@ -103,7 +138,7 @@ def evaluate_asset_qa(
     ref_mean_rgb_diff: Optional[float] = None
     if reference_png is not None:
         ref_arr = _load_rgba(reference_png)
-        silhouette_iou = _compute_silhouette_iou(arr, ref_arr)
+        silhouette_iou = _compute_silhouette_iou(arr, ref_arr, pivot=pivot)
         if ref_arr.shape == arr.shape:
             both = (arr[:, :, 3] > 127) & (ref_arr[:, :, 3] > 127)
             if both.any():

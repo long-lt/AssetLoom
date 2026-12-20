@@ -196,6 +196,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<QAReport>(r)),
+  recolorAsset: (assetId: string, payload: Record<string, unknown>) =>
+    fetch(`/api/assets/${encodeURIComponent(assetId)}/recolor`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<AssetVersion>(r)),
   listCharacters: (projectId: string) =>
     fetch(`/api/projects/${encodeURIComponent(projectId)}/characters`).then((r) =>
       handleJson<{ characters: CharacterBible[] }>(r)

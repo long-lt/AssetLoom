@@ -14,6 +14,7 @@ import {
 import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
 import { PhaseToolsPanel } from "./components/PhaseToolsPanel";
+import { VersionCompare } from "./components/VersionCompare";
 
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -34,6 +35,12 @@ export default function App() {
 
   const [newProjId, setNewProjId] = useState("svhk_pilot");
   const [newProjName, setNewProjName] = useState("Sử Việt: Hào Kiệt");
+  const [newEngine, setNewEngine] = useState("Godot 4");
+  const [newCellSize, setNewCellSize] = useState(320);
+  const [newFps, setNewFps] = useState(20);
+  const [newRosterSize, setNewRosterSize] = useState(10);
+  const [newGpuBudget, setNewGpuBudget] = useState(10);
+  const [newReviewBudget, setNewReviewBudget] = useState(5);
   const [prompt, setPrompt] = useState("Vietnamese historical general, painterly 2D mobile game concept");
   const [seed, setSeed] = useState(101);
   const [featherPx, setFeatherPx] = useState(4);
@@ -85,7 +92,9 @@ export default function App() {
   }
 
   useEffect(() => {
-    api.health().then(setHealth).catch(() => {});
+    const checkHealth = () => api.health().then(setHealth).catch(() => {});
+    checkHealth();
+    const healthTimer = window.setInterval(checkHealth, 15000);
     loadHardware(hwStyle, false);
     api
       .listProjects()
@@ -110,7 +119,10 @@ export default function App() {
     es.addEventListener("asset_created", reloadOnEvent);
     es.addEventListener("asset_approved", reloadOnEvent);
     es.addEventListener("asset_exported", reloadOnEvent);
-    return () => es.close();
+    return () => {
+      window.clearInterval(healthTimer);
+      es.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -130,10 +142,12 @@ export default function App() {
         name: newProjName.trim(),
         style_guide_id: hwStyle,
         style_keywords: hwStyle,
-        target_engine: "Godot 4",
-        cell_size: 320,
-        fps: 20,
-        expected_roster_size: 10,
+        target_engine: newEngine,
+        cell_size: newCellSize,
+        fps: newFps,
+        expected_roster_size: newRosterSize,
+        gpu_hour_budget: newGpuBudget,
+        review_hour_budget: newReviewBudget,
       });
       setProjects((prev) => [...prev, created]);
       setActiveProjectId(created.project_id);
@@ -310,7 +324,7 @@ export default function App() {
                 <input
                   value={newProjId}
                   onChange={(e) => setNewProjId(e.target.value)}
-                  className="mt-1 w-36 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                  className="mt-1 w-32 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
                 />
               </div>
               <div>
@@ -318,7 +332,74 @@ export default function App() {
                 <input
                   value={newProjName}
                   onChange={(e) => setNewProjName(e.target.value)}
-                  className="mt-1 w-48 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
+                  className="mt-1 w-40 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400">Engine</label>
+                <select
+                  value={newEngine}
+                  onChange={(e) => setNewEngine(e.target.value)}
+                  className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                >
+                  <option value="Godot 4">Godot 4</option>
+                  <option value="Unity">Unity</option>
+                  <option value="cocos2d-x">cocos2d-x</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400">Ô (px)</label>
+                <input
+                  type="number"
+                  min={64}
+                  max={1024}
+                  value={newCellSize}
+                  onChange={(e) => setNewCellSize(Number(e.target.value))}
+                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400">FPS</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={newFps}
+                  onChange={(e) => setNewFps(Number(e.target.value))}
+                  className="mt-1 w-14 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400">Số NV</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10000}
+                  value={newRosterSize}
+                  onChange={(e) => setNewRosterSize(Number(e.target.value))}
+                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400">Trần GPU(h)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={newGpuBudget}
+                  onChange={(e) => setNewGpuBudget(Number(e.target.value))}
+                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400">Duyệt(h)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={newReviewBudget}
+                  onChange={(e) => setNewReviewBudget(Number(e.target.value))}
+                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
                 />
               </div>
               <button
@@ -512,6 +593,8 @@ export default function App() {
           </div>
         </div>
 
+        <VersionCompare assets={assets} selectedAsset={selectedAsset} />
+
         <PhaseToolsPanel
           projectId={activeProjectId}
           selectedAsset={selectedAsset}
@@ -519,6 +602,8 @@ export default function App() {
           exportsList={exportsList}
           characters={characters}
           plan={plan}
+          maskSel={maskSel}
+          featherPx={featherPx}
           onRefresh={() => refreshProjectData(activeProjectId).catch(() => {})}
           onNotify={(kind, text) => setNotice({ kind, text })}
         />

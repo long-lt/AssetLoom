@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 import json
 import os
@@ -28,6 +29,7 @@ from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Re
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.image_ops import recolor_by_palette
 from backend.phase4_6 import (
     export_nine_slice_ui,
     generate_vfx_overlay,
@@ -118,6 +120,7 @@ class JobCreateRequest(BaseModel):
     steps: Optional[int] = None
     source_asset_id: Optional[str] = None
     master_asset_id: Optional[str] = None
+    reference_frame_id: Optional[str] = None
     action: Optional[str] = None
     strength: float = Field(default=0.55, ge=0.1, le=0.95)
     mask_box: Optional[List[int]] = Field(default=None, min_length=4, max_length=4)
@@ -148,6 +151,16 @@ class AtlasPackRequest(BaseModel):
     cell_size: int = Field(default=320, ge=64, le=1024)
     pivot_x: float = Field(default=0.5, ge=0.0, le=1.0)
     pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
+    clip_asset_ids: Optional[Dict[str, List[str]]] = None
+
+
+class RecolorRequest(BaseModel):
+    source_hex: str = Field(..., min_length=6, max_length=7)
+    target_hex: str = Field(..., min_length=6, max_length=7)
+    tolerance: float = Field(default=65.0, gt=0.0, le=442.0)
+    mask_box: Optional[List[int]] = Field(default=None, min_length=4, max_length=4)
+    mask_b64: Optional[str] = Field(default=None, max_length=MAX_B64_IMAGE_LEN)
+    feather_px: int = Field(default=0, ge=0, le=128)
 
 
 class VFXRequest(BaseModel):
@@ -197,6 +210,7 @@ def create_app(
     worker_url = (gpu_worker_url or os.environ.get("ASSETLOOM_GPU_WORKER_URL", "http://127.0.0.1:18770")).rstrip("/")
 
     store = AssetLoomStore(resolved_dir)
+    store.mark_interrupted_jobs_failed()
     broker = EventBroker()
     job_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="assetloom-job")
     hw_lock = threading.Lock()
@@ -208,7 +222,14 @@ def create_app(
                 hw_cache["profile"] = probe_hardware(work_dir=resolved_dir)
             return hw_cache["profile"]
 
-    app = FastAPI(title="AssetLoom Phase 1 MVP API", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            job_executor.shutdown(wait=False, cancel_futures=True)
+
+    app = FastAPI(title="AssetLoom Studio API", version="0.2.0", lifespan=lifespan)
     app.state.store = store
     app.state.broker = broker
     app.state.worker_url = worker_url
@@ -267,10 +288,18 @@ def create_app(
                 if master["project_id"] != project["project_id"] or master["status"] != "approved":
                     raise ValueError("master_asset_id must be an approved asset in the same project")
                 master_png = store.read_blob_verified(master["file_hash"])
+                ref_frame_b64: Optional[str] = None
+                if req.reference_frame_id:
+                    ref_asset = store.get_asset(req.reference_frame_id)
+                    if ref_asset["project_id"] != project["project_id"]:
+                        raise ValueError("reference_frame_id does not belong to project")
+                    ref_png = store.read_blob_verified(ref_asset["file_hash"])
+                    ref_frame_b64 = base64.b64encode(ref_png).decode("ascii")
                 res = _call_worker_json(
                     f"{worker_url}/generate/pose",
                     {
                         "master_image_b64": base64.b64encode(master_png).decode("ascii"),
+                        "reference_frame_b64": ref_frame_b64,
                         "action": req.action,
                         "prompt": prompt_sent,
                         "negative_prompt": req.negative_prompt,
@@ -292,6 +321,7 @@ def create_app(
                     provider=str(res["provider"]),
                     model=str(res["model"]),
                     parent_version_id=master["asset_id"],
+                    reference_frame_id=req.reference_frame_id,
                     action=req.action,
                     master_rev=master["master_rev"],
                     master_sha256=master["master_sha256"],
@@ -536,6 +566,54 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/assets/{asset_id}/recolor", status_code=201)
+    def recolor_asset(asset_id: str, body: RecolorRequest) -> Dict[str, Any]:
+        """Deterministic CPU palette recolor creating a new draft edit AssetVersion."""
+        try:
+            src = store.get_asset(asset_id)
+            orig_png = store.read_blob_verified(src["file_hash"])
+            box: Optional[Tuple[int, int, int, int]] = (
+                (int(body.mask_box[0]), int(body.mask_box[1]), int(body.mask_box[2]), int(body.mask_box[3]))
+                if body.mask_box and len(body.mask_box) == 4
+                else None
+            )
+            mask_png = base64.b64decode(body.mask_b64) if body.mask_b64 else None
+            recolored_png = recolor_by_palette(
+                orig_png,
+                source_hex=body.source_hex,
+                target_hex=body.target_hex,
+                tolerance=body.tolerance,
+                mask_box=box,
+                mask_png=mask_png,
+                feather_px=body.feather_px,
+            )
+            if (box is not None or mask_png is not None) and not verify_outside_mask_preserved(
+                orig_png, recolored_png, mask_box=box, feather_px=body.feather_px, mask_png=mask_png
+            ):
+                raise RuntimeError("Recolor modified pixels outside mask + feather_px")
+            prompt_desc = f"code_recolor {body.source_hex} -> {body.target_hex} (tol={body.tolerance})"
+            asset = store.create_asset_version(
+                project_id=src["project_id"],
+                kind="edit",
+                png_bytes=recolored_png,
+                prompt_raw=prompt_desc,
+                prompt_sent=prompt_desc,
+                seed=src["seed"],
+                provider="cpu_recolor",
+                model="palette_swap_v1",
+                parent_version_id=src["asset_id"],
+                mask_box=box,
+                feather_px=body.feather_px,
+                master_rev=src["master_rev"],
+                master_sha256=src["master_sha256"],
+            )
+            broker.publish("asset_created", asset)
+            return asset
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/characters")
     def list_characters(project_id: str) -> Dict[str, Any]:
         try:
@@ -582,6 +660,20 @@ def create_app(
             if asset["project_id"] != project_id or asset["status"] != "approved":
                 raise ValueError("Atlas packing requires an approved asset in the same project")
             raw = store.read_blob_verified(asset["file_hash"])
+            clip_frames: Optional[Dict[str, List[bytes]]] = None
+            if body.clip_asset_ids:
+                clip_frames = {}
+                for clip_name, aid_list in body.clip_asset_ids.items():
+                    frames_data: List[bytes] = []
+                    for aid in aid_list:
+                        fa = store.get_asset(aid)
+                        if fa["project_id"] != project_id or fa["status"] != "approved":
+                            raise ValueError(
+                                f"Clip '{clip_name}' asset {aid} must be an approved asset in the same project"
+                            )
+                        frames_data.append(store.read_blob_verified(fa["file_hash"]))
+                    if frames_data:
+                        clip_frames[clip_name] = frames_data
             res = pack_animation_atlas(
                 out_dir=store.exports_dir / "atlases",
                 project_id=project_id,
@@ -590,6 +682,8 @@ def create_app(
                 cell_size=body.cell_size,
                 pivot=(body.pivot_x, body.pivot_y),
                 target_engine=proj["target_engine"],
+                fps=proj["fps"],
+                clip_frames=clip_frames,
             )
             return {
                 "atlas_id": res["atlas_id"],
@@ -661,6 +755,8 @@ def create_app(
     def create_nine_slice(asset_id: str, body: NineSliceRequest) -> Dict[str, Any]:
         try:
             asset = store.get_asset(asset_id)
+            if asset["status"] != "approved":
+                raise ValueError("UI 9-Slice export requires an approved asset")
             raw = store.read_blob_verified(asset["file_hash"])
             res = export_nine_slice_ui(
                 out_dir=store.exports_dir / "nine_slice",
@@ -732,6 +828,7 @@ def create_app(
         sub = broker.subscribe()
 
         async def event_stream():
+            idle_ticks = 0
             try:
                 yield "event: connected\ndata: {\"status\": \"ok\"}\n\n"
                 while True:
@@ -739,8 +836,13 @@ def create_app(
                         break
                     try:
                         msg = sub.get_nowait()
+                        idle_ticks = 0
                         yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
                     except queue.Empty:
+                        idle_ticks += 1
+                        if idle_ticks >= 100:  # ~15s keep-alive heartbeat
+                            idle_ticks = 0
+                            yield ": keep-alive\n\n"
                         await asyncio.sleep(0.15)
             finally:
                 broker.unsubscribe(sub)

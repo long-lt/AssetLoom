@@ -170,6 +170,122 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             )
             self.assertEqual(bad_cb.status_code, 404)
 
+            # UI 9-Slice must reject draft assets
+            bad_ns = client.post(
+                f"/api/assets/{draft_id}/nine-slice",
+                json={"left": 8, "right": 8, "top": 8, "bottom": 8},
+            )
+            self.assertEqual(bad_ns.status_code, 400)
+
+            # Phase 3: Code-based recolor (with strict mask preservation)
+            rec = client.post(
+                f"/api/assets/{master_id}/recolor",
+                json={
+                    "source_hex": "#2D5FA0",
+                    "target_hex": "#B43228",
+                    "tolerance": 70.0,
+                    "mask_box": [32, 20, 64, 70],
+                    "feather_px": 2,
+                },
+            )
+            self.assertEqual(rec.status_code, 201)
+            recolored_id = rec.json()["asset_id"]
+            self.assertEqual(rec.json()["status"], "draft")
+            self.assertEqual(rec.json()["provider"], "cpu_recolor")
+
+            # Approve recolored frame and pack a multi-frame approved Atlas
+            recolored_approved = client.post(f"/api/assets/{recolored_id}/approve").json()["asset_id"]
+            mf_atlas = client.post(
+                "/api/projects/svhk_e2e/atlas",
+                json={
+                    "asset_id": master_id,
+                    "character_name": "VN-029",
+                    "cell_size": 256,
+                    "clip_asset_ids": {"idle": [master_id, recolored_approved], "attack": [recolored_approved]},
+                },
+            )
+            self.assertEqual(mf_atlas.status_code, 201)
+            mf_man = mf_atlas.json()["manifest"]
+            self.assertEqual(mf_man["meta"]["frame_count"], 3)
+            self.assertEqual(mf_man["animations"]["idle"]["source"], "approved_keyframes")
+            self.assertEqual(len(mf_man["animations"]["idle"]["frames"]), 2)
+
+    def test_anchor_aligned_iou_recolor_and_gpu_worker_flux_helpers(self) -> None:
+        from backend.storage import AssetLoomStore
+        from prototype.hardware_advisor import HardwareProfile
+        from workers.gpu_worker import DiffusersEngine, build_concept_kwargs, is_flux_model
+
+        # Anchor-aligned IoU: identical silhouette shifted in canvas must still align to IoU == 1.0
+        im1 = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        ImageDraw.Draw(im1).rectangle((20, 30, 60, 100), fill=(40, 80, 160, 255))
+        im2 = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        ImageDraw.Draw(im2).rectangle((55, 10, 95, 80), fill=(40, 80, 160, 255))
+        b1, b2 = io.BytesIO(), io.BytesIO()
+        im1.save(b1, format="PNG")
+        im2.save(b2, format="PNG")
+        qa_shifted = evaluate_asset_qa(b2.getvalue(), reference_png=b1.getvalue())
+        self.assertEqual(qa_shifted["silhouette_iou"], 1.0)
+
+        # Interrupted job recovery on restart
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AssetLoomStore(Path(tmp))
+            store.create_project(project_id="p_rec", name="Recover", style_guide_id="cel")
+            job = store.create_job("p_rec", "concept", {"prompt": "hero"})
+            store.update_job(job["job_id"], status="running")
+            recovered = store.mark_interrupted_jobs_failed()
+            self.assertEqual(recovered, 1)
+            after = store.get_job(job["job_id"])
+            self.assertEqual(after["status"], "failed")
+            self.assertIn("restarted", (after["error_message"] or "").lower())
+
+        # FLUX vs SDXL inference kwargs & pipeline release
+        self.assertTrue(is_flux_model("black-forest-labs/FLUX.1-schnell"))
+        self.assertFalse(is_flux_model("stabilityai/stable-diffusion-xl-base-1.0"))
+        flux_kw = build_concept_kwargs(
+            model_id="black-forest-labs/FLUX.1-schnell",
+            prompt="hero",
+            negative_prompt="blurry",
+            width=768,
+            height=1024,
+            steps=4,
+            guidance_scale=None,
+            generator=None,
+        )
+        self.assertEqual(flux_kw["guidance_scale"], 0.0)
+        self.assertNotIn("negative_prompt", flux_kw)
+
+        sdxl_kw = build_concept_kwargs(
+            model_id="stabilityai/stable-diffusion-xl-base-1.0",
+            prompt="hero",
+            negative_prompt="blurry",
+            width=640,
+            height=896,
+            steps=25,
+            guidance_scale=None,
+            generator=None,
+        )
+        self.assertEqual(sdxl_kw["guidance_scale"], 5.5)
+        self.assertEqual(sdxl_kw["negative_prompt"], "blurry")
+
+        dummy_hw = HardwareProfile(
+            os_name="Windows",
+            os_version="11",
+            arch="AMD64",
+            cpu_name="TestCPU",
+            cpu_cores=8,
+            ram_gb=16.0,
+            free_disk_gb=100.0,
+            backend="cpu",
+            gpu_name=None,
+            vram_gb=None,
+        )
+        eng = DiffusersEngine(dummy_hw)
+        eng._pipeline = object()
+        eng._loaded_key = ("concept", "m", "fp16")
+        eng._release_pipeline()
+        self.assertIsNone(eng._pipeline)
+        self.assertIsNone(eng._loaded_key)
+
 
 if __name__ == "__main__":
     unittest.main()

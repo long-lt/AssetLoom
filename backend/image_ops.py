@@ -207,3 +207,71 @@ def read_png_metadata(png_bytes: bytes) -> Optional[Dict[str, Any]]:
         return parsed if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         return None
+
+
+def _parse_hex_rgb(hex_color: str) -> Tuple[int, int, int]:
+    h = hex_color.strip().lstrip("#")
+    if len(h) != 6:
+        raise ValueError(f"Invalid hex color: {hex_color!r}")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def recolor_by_palette(
+    png_bytes: bytes,
+    *,
+    source_hex: str,
+    target_hex: str,
+    tolerance: float = 65.0,
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    mask_png: Optional[bytes] = None,
+    feather_px: int = 0,
+) -> bytes:
+    """Deterministic CPU code-based recolor (SPEC_V3 Phase 3).
+
+    Shifts pixels whose RGB Euclidean distance to `source_hex` is within
+    `tolerance` toward `target_hex` while preserving relative luminance shading
+    and alpha. If a mask is provided, pixels outside `mask + feather_px` remain
+    100% bit-identical to the original image.
+    """
+    if tolerance <= 0 or tolerance > 442:
+        raise ValueError("tolerance must be in (0, 442]")
+    src_rgb = np.array(_parse_hex_rgb(source_hex), dtype=np.float32)
+    dst_rgb = np.array(_parse_hex_rgb(target_hex), dtype=np.float32)
+
+    orig = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    arr = np.asarray(orig, dtype=np.uint8).copy()
+    rgb = arr[:, :, :3].astype(np.float32)
+    alpha = arr[:, :, 3]
+
+    dist = np.linalg.norm(rgb - src_rgb[None, None, :], axis=2)
+    # Smooth weight: 1.0 at exact match, tapering to 0.0 at tolerance boundary
+    weight = np.clip(1.0 - (dist / float(tolerance)), 0.0, 1.0)
+    weight = np.where(alpha > 0, weight, 0.0)
+
+    if mask_box is not None or mask_png is not None:
+        soft_mask, support = build_mask(
+            orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+        )
+        mask_w = np.asarray(soft_mask, dtype=np.float32) / 255.0
+        weight = np.where(support, weight * mask_w, 0.0)
+
+    # Preserve pixel luminance ratio relative to source color so shading stays natural
+    src_lum = max(1.0, float(0.299 * src_rgb[0] + 0.587 * src_rgb[1] + 0.114 * src_rgb[2]))
+    pix_lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    lum_ratio = np.clip(pix_lum / src_lum, 0.25, 2.0)[:, :, None]
+    recolored = np.clip(dst_rgb[None, None, :] * lum_ratio, 0.0, 255.0)
+
+    w3 = weight[:, :, None]
+    out_rgb = np.round(rgb * (1.0 - w3) + recolored * w3).astype(np.uint8)
+    out_arr = arr.copy()
+    out_arr[:, :, :3] = out_rgb
+
+    if mask_box is not None or mask_png is not None:
+        _, support = build_mask(
+            orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+        )
+        out_arr[~support] = arr[~support]
+
+    buf = io.BytesIO()
+    Image.fromarray(out_arr, mode="RGBA").save(buf, format="PNG")
+    return buf.getvalue()

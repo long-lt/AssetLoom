@@ -70,21 +70,49 @@ def pack_animation_atlas(
     cell_size: int = 320,
     pivot: Tuple[float, float] = (0.5, 0.9375),
     target_engine: str = "Godot 4",
+    fps: int = 12,
     clip_plans: Optional[Dict[str, Tuple[int, bool, List[Tuple[int, float, float]]]]] = None,
+    clip_frames: Optional[Dict[str, List[bytes]]] = None,
 ) -> Dict[str, Any]:
-    """Pack a base sprite into a multi-clip RGBA animation atlas + engine manifest."""
+    """Pack real approved pose frames and/or code-transformed clips into an RGBA animation atlas."""
     plans = clip_plans or DEFAULT_CODE_ANIM_PLANS
     src = Image.open(io.BytesIO(base_png)).convert("RGBA")
     rendered: List[Tuple[str, Image.Image]] = []
     animations: Dict[str, Any] = {}
 
-    for clip, (fps, loop, transforms) in plans.items():
-        frame_ids: List[str] = []
-        for idx, (dx, sy, deg) in enumerate(transforms):
-            fid = f"{clip}_{idx:02d}"
-            rendered.append((fid, _place_on_cell(src, cell_size, pivot, dx=dx, sy=sy, deg=deg)))
-            frame_ids.append(fid)
-        animations[clip] = {"fps": fps, "loop": loop, "frames": frame_ids}
+    if clip_frames:
+        for clip, frame_bytes_list in clip_frames.items():
+            if not frame_bytes_list:
+                continue
+            frame_ids: List[str] = []
+            for idx, fb in enumerate(frame_bytes_list):
+                fid = f"{clip}_{idx:02d}"
+                frame_im = Image.open(io.BytesIO(fb)).convert("RGBA")
+                rendered.append((fid, _place_on_cell(frame_im, cell_size, pivot)))
+                frame_ids.append(fid)
+            default_fps, default_loop = plans.get(clip, (fps, clip == "idle"))[:2]
+            animations[clip] = {
+                "fps": default_fps,
+                "loop": default_loop,
+                "source": "approved_keyframes",
+                "frames": frame_ids,
+            }
+    else:
+        for clip, (clip_fps, loop, transforms) in plans.items():
+            frame_ids = []
+            for idx, (dx, sy, deg) in enumerate(transforms):
+                fid = f"{clip}_{idx:02d}"
+                rendered.append((fid, _place_on_cell(src, cell_size, pivot, dx=dx, sy=sy, deg=deg)))
+                frame_ids.append(fid)
+            animations[clip] = {
+                "fps": clip_fps,
+                "loop": loop,
+                "source": "code_transform",
+                "frames": frame_ids,
+            }
+
+    if not rendered:
+        raise ValueError("No frames provided for animation atlas packing")
 
     cols = min(8, max(1, len(rendered)))
     rows = math.ceil(len(rendered) / cols)
