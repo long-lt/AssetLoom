@@ -19,12 +19,16 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -270,14 +274,19 @@ class DiffusersEngine:
         else:
             cls = AutoPipelineForText2Image
         t0 = time.perf_counter()
-        try:
-            pipe = cls.from_pretrained(plan["model_id"], **kwargs)
-        except Exception:
-            if "variant" in kwargs:
-                kwargs.pop("variant", None)
+        local_file = Path(plan["model_id"])
+        if local_file.is_file() and hasattr(cls, "from_single_file"):
+            single_kwargs = {k: v for k, v in kwargs.items() if k in {"torch_dtype", "use_safetensors"}}
+            pipe = cls.from_single_file(str(local_file), **single_kwargs)
+        else:
+            try:
                 pipe = cls.from_pretrained(plan["model_id"], **kwargs)
-            else:
-                raise
+            except Exception:
+                if "variant" in kwargs:
+                    kwargs.pop("variant", None)
+                    pipe = cls.from_pretrained(plan["model_id"], **kwargs)
+                else:
+                    raise
         self._apply_memory_flags(pipe, plan["memory_flags"], plan["backend"])
         load_s = round(time.perf_counter() - t0, 2)
         self._pipeline = pipe
@@ -481,12 +490,441 @@ class DiffusersEngine:
             }
 
 
-class GPUWorkerHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+def _read_nvidia_vram_used_mib() -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+        ).strip()
+        first = out.splitlines()[0].strip()
+        return round(float(first), 1)
+    except Exception:
+        return None
 
-    def __init__(self, server_address: Tuple[str, int], hw: Optional[HardwareProfile] = None) -> None:
+
+class ComfyUILocalEngine:
+    """Local SDXL GPU inference engine backed by a running local ComfyUI HTTP server.
+
+    Uses only already-installed local checkpoints (never downloads models) and
+    enforces AssetLoom's strict outside-mask pixel preservation via image_ops.
+    """
+
+    def __init__(
+        self,
+        hw: HardwareProfile,
+        comfyui_url: str,
+        checkpoint_name: Optional[str] = None,
+    ) -> None:
+        self.hw = hw
+        self.comfyui_url = comfyui_url.rstrip("/")
+        self.checkpoint_name = checkpoint_name
+        self._lock = threading.Lock()
+        self._loaded_checkpoint: Optional[str] = None
+
+    def _http_json(
+        self,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 120.0,
+    ) -> Dict[str, Any]:
+        url = f"{self.comfyui_url}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Local ComfyUI HTTP {exc.code} at {url}: {detail}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Cannot reach local ComfyUI at {url}: {exc.reason}") from exc
+
+    def list_installed_checkpoints(self) -> List[str]:
+        info = self._http_json("/object_info/CheckpointLoaderSimple", timeout=10.0)
+        raw = info.get("CheckpointLoaderSimple", {}).get("input", {}).get("required", {}).get("ckpt_name", [[]])
+        if isinstance(raw, list) and raw and isinstance(raw[0], list):
+            return [str(x) for x in raw[0]]
+        return []
+
+    def check_runtime(self) -> Dict[str, Any]:
+        try:
+            stats = self._http_json("/system_stats", timeout=5.0)
+            ckpts = self.list_installed_checkpoints()
+            sys_info = stats.get("system", {})
+            devices = stats.get("devices", [])
+            has_cuda = any(str(d.get("type", "")).lower() == "cuda" for d in devices)
+            return {
+                "backend_engine": "comfyui_local",
+                "comfyui_url": self.comfyui_url,
+                "comfyui_version": sys_info.get("comfyui_version"),
+                "torch_installed": bool(sys_info.get("pytorch_version")),
+                "torch_version": sys_info.get("pytorch_version"),
+                "diffusers_installed": False,
+                "diffusers_version": None,
+                "cuda_available": has_cuda,
+                "mps_available": False,
+                "installed_checkpoints": ckpts,
+                "runtime_ready": bool(ckpts),
+                "missing": [] if ckpts else ["local_sdxl_checkpoint"],
+            }
+        except RuntimeError as exc:
+            return {
+                "backend_engine": "comfyui_local",
+                "comfyui_url": self.comfyui_url,
+                "torch_installed": False,
+                "diffusers_installed": False,
+                "cuda_available": False,
+                "mps_available": False,
+                "installed_checkpoints": [],
+                "runtime_ready": False,
+                "missing": [str(exc)],
+            }
+
+    def resolve_checkpoint(self, requested_model: Optional[str] = None) -> str:
+        installed = self.list_installed_checkpoints()
+        if not installed:
+            raise RuntimeError(
+                f"No installed checkpoints found in local ComfyUI at {self.comfyui_url}"
+            )
+        if requested_model and requested_model in installed:
+            return requested_model
+        if self.checkpoint_name and self.checkpoint_name in installed:
+            return self.checkpoint_name
+        # Prefer installed SDXL base checkpoint
+        for ckpt in installed:
+            if "sd_xl" in ckpt.lower() or "sdxl" in ckpt.lower():
+                return ckpt
+        return installed[0]
+
+    def resolve_plan(
+        self,
+        style: str,
+        model_id: Optional[str] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        steps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        report = recommend_models(self.hw, style=style)
+        chosen = report["recommendations"][0]
+        resolved_ckpt = model_id or self.checkpoint_name or "sd_xl_base_1.0.safetensors"
+        try:
+            resolved_ckpt = self.resolve_checkpoint(model_id)
+        except RuntimeError:
+            pass
+        return {
+            "model_id": resolved_ckpt,
+            "precision": chosen["precision"],
+            "width": int(width or chosen["resolution"][0]),
+            "height": int(height or chosen["resolution"][1]),
+            "steps": int(steps or chosen["steps"]),
+            "memory_flags": ["comfyui_local_vram_manager"],
+            "backend": self.hw.backend,
+            "tier_id": report["tier"]["id"],
+        }
+
+    def _upload_image(self, png_bytes: bytes, filename: str) -> str:
+        boundary = "----AssetLoomWorkerBoundary8F3A9C"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
+            f"Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8") + png_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = Request(
+            f"{self.comfyui_url}/upload/image",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=30.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return str(data["name"])
+        except Exception as exc:
+            raise RuntimeError(f"Failed to upload image to local ComfyUI: {exc}") from exc
+
+    def _fetch_output_image(self, filename: str, subfolder: str, img_type: str) -> bytes:
+        qs = urlencode({"filename": filename, "subfolder": subfolder, "type": img_type})
+        with urlopen(f"{self.comfyui_url}/view?{qs}", timeout=30.0) as resp:
+            return resp.read()
+
+    def _execute_workflow(self, workflow: Dict[str, Any], timeout: float = 300.0) -> Tuple[bytes, float, Optional[float]]:
+        t0 = time.perf_counter()
+        queued = self._http_json("/prompt", {"prompt": workflow}, timeout=30.0)
+        prompt_id = queued.get("prompt_id")
+        if not prompt_id:
+            raise RuntimeError(f"ComfyUI rejected workflow: {queued}")
+        peak_vram = _read_nvidia_vram_used_mib()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            cur_vram = _read_nvidia_vram_used_mib()
+            if cur_vram is not None and (peak_vram is None or cur_vram > peak_vram):
+                peak_vram = cur_vram
+            hist = self._http_json(f"/history/{prompt_id}", timeout=15.0)
+            if prompt_id in hist:
+                entry = hist[prompt_id]
+                status = entry.get("status", {})
+                if status.get("status_str") == "error":
+                    raise RuntimeError(f"ComfyUI workflow error: {status}")
+                for node_out in entry.get("outputs", {}).values():
+                    imgs = node_out.get("images")
+                    if imgs:
+                        info = imgs[0]
+                        raw = self._fetch_output_image(
+                            str(info["filename"]),
+                            str(info.get("subfolder", "")),
+                            str(info.get("type", "output")),
+                        )
+                        return raw, round(time.perf_counter() - t0, 2), peak_vram
+            time.sleep(0.25)
+        raise RuntimeError(f"Timed out waiting for ComfyUI prompt {prompt_id}")
+
+    def generate_concept(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str = "",
+        style: str = "cel_shading",
+        seed: int = 42,
+        model_id: Optional[str] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        steps: Optional[int] = None,
+        guidance_scale: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            ckpt = self.resolve_checkpoint(model_id)
+            plan = self.resolve_plan(style, model_id=ckpt, width=width, height=height, steps=steps)
+            cfg = 5.5 if guidance_scale is None else float(guidance_scale)
+            workflow = {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
+                "4": {
+                    "class_type": "EmptyLatentImage",
+                    "inputs": {"width": plan["width"], "height": plan["height"], "batch_size": 1},
+                },
+                "5": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "seed": int(seed),
+                        "steps": plan["steps"],
+                        "cfg": cfg,
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "denoise": 1.0,
+                        "model": ["1", 0],
+                        "positive": ["2", 0],
+                        "negative": ["3", 0],
+                        "latent_image": ["4", 0],
+                    },
+                },
+                "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+                "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "assetloom_concept"}},
+            }
+            is_cold = self._loaded_checkpoint != ckpt
+            raw_png, elapsed_s, peak_mib = self._execute_workflow(workflow)
+            self._loaded_checkpoint = ckpt
+            im = Image.open(io.BytesIO(raw_png)).convert("RGBA")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+            return {
+                "provider": f"comfyui_{plan['backend']}",
+                "model": ckpt,
+                "precision": plan["precision"],
+                "device": self.hw.gpu_name or self.hw.cpu_name,
+                "width": im.width,
+                "height": im.height,
+                "steps": plan["steps"],
+                "seed": int(seed),
+                "load_s": elapsed_s if is_cold else 0.0,
+                "generation_s": elapsed_s,
+                "peak_vram_mib": peak_mib,
+                "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                "image_b64": base64.b64encode(png_bytes).decode("ascii"),
+            }
+
+    def generate_inpaint(
+        self,
+        *,
+        original_png: bytes,
+        mask_box: Optional[Tuple[int, int, int, int]] = None,
+        mask_png: Optional[bytes] = None,
+        feather_px: int = 0,
+        prompt: str,
+        negative_prompt: str = "",
+        style: str = "cel_shading",
+        seed: int = 42,
+        model_id: Optional[str] = None,
+        steps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            ckpt = self.resolve_checkpoint(model_id)
+            seeded_png = infill_masked_region(
+                original_png, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+            )
+            orig = Image.open(io.BytesIO(seeded_png)).convert("RGB")
+            plan = self.resolve_plan(style, model_id=ckpt, width=orig.width, height=orig.height, steps=steps)
+            uploaded = self._upload_image(seeded_png, f"inpaint_{seed}.png")
+            workflow = {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
+                "4": {"class_type": "LoadImage", "inputs": {"image": uploaded}},
+                "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
+                "6": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "seed": int(seed),
+                        "steps": plan["steps"],
+                        "cfg": 5.5,
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "denoise": 0.65,
+                        "model": ["1", 0],
+                        "positive": ["2", 0],
+                        "negative": ["3", 0],
+                        "latent_image": ["5", 0],
+                    },
+                },
+                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
+                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "assetloom_inpaint"}},
+            }
+            is_cold = self._loaded_checkpoint != ckpt
+            gen_raw, elapsed_s, peak_mib = self._execute_workflow(workflow)
+            self._loaded_checkpoint = ckpt
+            final_png = apply_mask_composite(
+                original_png,
+                gen_raw,
+                mask_box=mask_box,
+                feather_px=feather_px,
+                mask_png=mask_png,
+            )
+            return {
+                "provider": f"comfyui_{plan['backend']}",
+                "model": ckpt,
+                "precision": plan["precision"],
+                "device": self.hw.gpu_name or self.hw.cpu_name,
+                "width": orig.width,
+                "height": orig.height,
+                "steps": plan["steps"],
+                "seed": int(seed),
+                "load_s": elapsed_s if is_cold else 0.0,
+                "generation_s": elapsed_s,
+                "peak_vram_mib": peak_mib,
+                "sha256": hashlib.sha256(final_png).hexdigest(),
+                "image_b64": base64.b64encode(final_png).decode("ascii"),
+            }
+
+    def generate_pose(
+        self,
+        *,
+        master_png: bytes,
+        action: str,
+        prompt: str,
+        negative_prompt: str = "",
+        style: str = "cel_shading",
+        seed: int = 42,
+        strength: float = 0.65,
+        model_id: Optional[str] = None,
+        steps: Optional[int] = None,
+        reference_frame_png: Optional[bytes] = None,
+        ip_adapter_repo: Optional[str] = None,
+        ip_adapter_weight: Optional[str] = None,
+        ip_adapter_scale: float = 0.6,
+    ) -> Dict[str, Any]:
+        del ip_adapter_repo, ip_adapter_weight, ip_adapter_scale
+        with self._lock:
+            ckpt = self.resolve_checkpoint(model_id)
+            master = Image.open(io.BytesIO(master_png)).convert("RGB")
+            init_img = master
+            if reference_frame_png is not None:
+                ref_im = Image.open(io.BytesIO(reference_frame_png)).convert("RGB")
+                if ref_im.size != master.size:
+                    ref_im = ref_im.resize(master.size, Image.Resampling.LANCZOS)
+                init_img = Image.blend(master, ref_im, alpha=0.25)
+            init_buf = io.BytesIO()
+            init_img.save(init_buf, format="PNG")
+            uploaded = self._upload_image(init_buf.getvalue(), f"pose_master_{seed}.png")
+            plan = self.resolve_plan(style, model_id=ckpt, width=master.width, height=master.height, steps=steps)
+            pose_prompt = (
+                f"{prompt}, dynamic {action} action pose in mid-motion, "
+                "clear weapon swing and body lean, keep exact same character identity, colors and outfit"
+            )
+            workflow = {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_prompt, "clip": ["1", 1]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
+                "4": {"class_type": "LoadImage", "inputs": {"image": uploaded}},
+                "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
+                "6": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "seed": int(seed),
+                        "steps": plan["steps"],
+                        "cfg": 6.0,
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "denoise": float(strength),
+                        "model": ["1", 0],
+                        "positive": ["2", 0],
+                        "negative": ["3", 0],
+                        "latent_image": ["5", 0],
+                    },
+                },
+                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
+                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "assetloom_pose"}},
+            }
+            is_cold = self._loaded_checkpoint != ckpt
+            raw_png, elapsed_s, peak_mib = self._execute_workflow(workflow)
+            self._loaded_checkpoint = ckpt
+            im = Image.open(io.BytesIO(raw_png)).convert("RGBA")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+            return {
+                "provider": f"comfyui_{plan['backend']}",
+                "model": ckpt,
+                "precision": plan["precision"],
+                "device": self.hw.gpu_name or self.hw.cpu_name,
+                "action": action,
+                "used_reference_frame": reference_frame_png is not None,
+                "identity_adapter": "comfyui_img2img_local_sdxl",
+                "width": im.width,
+                "height": im.height,
+                "steps": plan["steps"],
+                "seed": int(seed),
+                "load_s": elapsed_s if is_cold else 0.0,
+                "generation_s": elapsed_s,
+                "peak_vram_mib": peak_mib,
+                "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                "image_b64": base64.b64encode(png_bytes).decode("ascii"),
+            }
+
+
+class GPUWorkerHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        hw: Optional[HardwareProfile] = None,
+        comfyui_url: Optional[str] = None,
+        local_checkpoint: Optional[str] = None,
+    ) -> None:
         self.hw = hw or probe_hardware()
-        self.engine = DiffusersEngine(self.hw)
+        resolved_comfy = comfyui_url or os.environ.get("ASSETLOOM_COMFYUI_URL")
+        resolved_ckpt = local_checkpoint or os.environ.get("ASSETLOOM_LOCAL_CHECKPOINT")
+        if resolved_comfy:
+            self.engine: Any = ComfyUILocalEngine(
+                self.hw,
+                comfyui_url=resolved_comfy,
+                checkpoint_name=resolved_ckpt,
+            )
+        else:
+            self.engine = DiffusersEngine(self.hw)
         super().__init__(server_address, GPUWorkerHandler)
 
 
@@ -517,7 +955,11 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/health":
-            rt = check_ai_runtime()
+            rt = (
+                self.server.engine.check_runtime()
+                if hasattr(self.server.engine, "check_runtime")
+                else check_ai_runtime()
+            )
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -634,6 +1076,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_WORKER_PORT)
     parser.add_argument(
+        "--comfyui-url",
+        default=os.environ.get("ASSETLOOM_COMFYUI_URL"),
+        help="Optional local ComfyUI HTTP URL (e.g. http://127.0.0.1:8188) to run installed local SDXL checkpoints.",
+    )
+    parser.add_argument(
+        "--local-checkpoint",
+        default=os.environ.get("ASSETLOOM_LOCAL_CHECKPOINT"),
+        help="Optional installed local checkpoint filename (e.g. sd_xl_base_1.0.safetensors).",
+    )
+    parser.add_argument(
         "--allow-remote",
         action="store_true",
         help="Explicitly allow binding a non-loopback address (for trusted LAN GPU workers).",
@@ -643,7 +1095,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit(
             f"Refusing to bind non-loopback host {args.host!r} without --allow-remote"
         )
-    server = GPUWorkerHTTPServer((args.host, args.port))
+    server = GPUWorkerHTTPServer(
+        (args.host, args.port),
+        comfyui_url=args.comfyui_url,
+        local_checkpoint=args.local_checkpoint,
+    )
     print(
         f"AssetLoom GPU Worker listening on http://{args.host}:{args.port} "
         f"({server.hw.gpu_name or server.hw.cpu_name} [{server.hw.backend.upper()}])",
