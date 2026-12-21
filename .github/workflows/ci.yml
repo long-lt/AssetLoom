@@ -1,0 +1,97 @@
+name: AssetLoom CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests-coverage:
+    name: Backend Tests & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install backend dependencies and coverage
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt coverage
+      - name: Run Python unit & integration tests with coverage
+        run: |
+          mkdir -p artifacts
+          coverage run --source=backend,prototype,workers/gpu_worker,workers/benchmark_d4_pilot -m unittest discover -s tests -v
+          coverage report -m
+          coverage xml -o artifacts/backend-coverage.xml
+          coverage html -d artifacts/backend-coverage-html
+      - name: Upload backend coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: |
+            artifacts/backend-coverage.xml
+            artifacts/backend-coverage-html
+
+  frontend-tests-build:
+    name: Frontend Tests, Coverage & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Run frontend tests with coverage artifact
+        working-directory: frontend
+        run: |
+          mkdir -p ../artifacts
+          node --experimental-strip-types --disable-warning=ExperimentalWarning --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=../artifacts/frontend-coverage.lcov --test-reporter=spec --test-reporter-destination=stdout tests/ui_state_regression.test.ts
+      - name: Build TypeScript & Vite production bundle
+        working-directory: frontend
+        run: npm run build
+      - name: Upload frontend build & coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build-and-coverage
+          path: |
+            artifacts/frontend-coverage.lcov
+            frontend/dist
+
+  windows-bootstrap-smoke:
+    name: Windows Bootstrap & Launch Smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run one-command Windows bootstrap & safe rerun smoke
+        shell: pwsh
+        run: |
+          $smokeData = Join-Path $env:RUNNER_TEMP "assetloom-ci-smoke"
+          .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Safe rerun check: must reuse venv, node_modules, and SQLite DB cleanly
+          .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
+          exit $LASTEXITCODE
+      - name: Upload Windows smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-bootstrap-smoke-logs
+          path: ${{ runner.temp }}\assetloom-ci-smoke\logs
+          if-no-files-found: ignore
