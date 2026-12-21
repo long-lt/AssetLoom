@@ -121,6 +121,10 @@ $env:HF_HUB_DISABLE_IMPLICIT_TOKEN = "1"
 - **Chuẩn UTF-8 trên Windows**:
   - PowerShell 5.1 và Python trên Windows có thể mặc định dùng bảng mã ANSI/OEM cũ nếu không bật chế độ UTF-8.
   - `scripts/assetloom-win.ps1` và CI Windows đặt sẵn `PYTHONUTF8=1` và `PYTHONIOENCODING=utf-8`; toàn bộ manifest JSON được đọc/ghi rõ ràng với `encoding="utf-8"`, còn provenance nhúng trong ảnh PNG dùng chuẩn chunk **`iTXt` (UTF-8)** giúp ký tự tiếng Việt có dấu đi qua vòng lặp xuất–đọc nguyên vẹn trên Windows, macOS và Linux.
+- **Chính sách prompt tiếng Anh cho image model (`backend/prompt_policy.py`)**:
+  - Mọi `prompt` và `negative_prompt` gửi sang ComfyUI hoặc Diffusers (`create`, `regenerate`, `inpaint`, `pose`, `batch`, `replay`) đều đi qua bộ kiểm tra bảo thủ yêu cầu tiếng Anh rõ ràng, không dùng dịch vụ dịch ngoài và không âm thầm cắt chữ; khi không chắc chắn sẽ yêu cầu viết lại bằng tiếng Anh.
+  - Không dùng kiểm tra ASCII-only: tên riêng có dấu (ví dụ `Lý Thường Kiệt`, `Trưng Trắc`, `José`, `Jeanne d'Arc`), từ mượn tiếng Anh chuẩn (`café`, `épée`) và các tag tiếng Anh ngắn (`blurry, lowres`, `hero idle`, `flat cel-shaded`) được chấp nhận; metadata PNG/JSON cũ được giữ nguyên vẹn khi đọc và khi replay.
+  - **Giới hạn của heuristic không phụ thuộc thư viện ngoài**: bộ kiểm tra dựa trên từ điển lõi tiếng Anh + thuật ngữ game-art kèm tách hậu tố cơ bản; thuật ngữ tiếng Anh hiếm/chuyên biệt chưa có trong từ điển có thể bị yêu cầu viết lại thận trọng, và một từ ngoại ngữ không dấu đơn lẻ xen trong câu tiếng Anh dài có thể lọt nếu không nằm trong danh sách chặn tường minh.
 
 ## Tài liệu tham chiếu
 

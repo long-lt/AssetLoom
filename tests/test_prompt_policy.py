@@ -287,6 +287,7 @@ class PromptPolicyUnitTests(unittest.TestCase):
             "scholar Nguyễn Trãi in emerald silk robe, soft painterly lighting",
             "knight Jeanne d'Arc holding an épée outside a rustic café, clean silhouette",
             "archer José aiming a wooden bow, full body sprite on pure white background",
+            "Lý Thường Kiệt, full-body 2D sprite in bronze armor",
         ]
         for text in cases:
             p, neg = enforce_english_model_prompts(
@@ -296,18 +297,59 @@ class PromptPolicyUnitTests(unittest.TestCase):
             self.assertEqual(p, text)
             self.assertEqual(neg, ENGLISH_DEFAULT_NEGATIVE_PROMPT)
 
-    def test_rejects_non_english_prompts_and_negative_prompts_asking_for_rewrite(self) -> None:
+    def test_allows_valid_short_english_tags_in_both_fields(self) -> None:
+        short_prompts = [
+            "hero",
+            "hero idle",
+            "knight hero",
+            "gold emblem",
+            "flat cel-shaded",
+            "pixel art, 2d sprite",
+            "wide shot, clean silhouette",
+        ]
+        short_negatives = [
+            "blurry",
+            "blurry, lowres",
+            "cropped feet, extra limbs",
+            "no shadow",
+            "text, watermark",
+        ]
+        for p in short_prompts:
+            for neg in short_negatives:
+                got_p, got_neg = enforce_english_model_prompts(prompt=p, negative_prompt=neg)
+                self.assertEqual(got_p, p)
+                self.assertEqual(got_neg, neg)
+
+    def test_rejects_non_english_italian_dutch_mixed_and_uncertain_on_both_fields(self) -> None:
         bad_prompts = [
+            # Vietnamese (accented & unaccented)
             "Tướng quân Lý Thường Kiệt cầm kiếm mặc giáp đồng trên nền trắng",
             "tuong linh cam kiem mac giap do nen trang",
+            # Non-Latin scripts
             "手持长剑的将军角色立绘",
             "рыцарь в доспехах с мечом",
+            # Spanish & French
             "guerrero con armadura dorada y espada sobre fondo blanco",
             "chevalier avec armure et épée sur fond blanc",
+            # Italian & Dutch
+            "cavaliere con armatura d'oro e spada su sfondo bianco",
+            "guerriero medievale con scudo luminoso",
+            "ridder in gouden harnas met zwaard op witte achtergrond",
+            "volledige figuur zonder schaduw op witte achtergrond",
+            # Mixed English + non-English clauses
+            "full-body 2D sprite of knight, sfocato e piedi tagliati",
+            "knight hero in silver armor, op witte achtergrond zonder schaduw",
+            "hero sprite op witte achtergrond",
+            "full-body warrior, cavaliere con spada",
+            # Uncertain / unrecognized Latin text (not in any blocklist) & bare name without English
+            "blorptax flibber wuzzle",
+            "hero sprite, zqxv plorm",
+            "Lý Thường Kiệt",
         ]
         for bad in bad_prompts:
-            with self.assertRaises(PromptLanguageError) as ctx:
+            with self.assertRaises(PromptLanguageError, msg=f"Expected prompt rejection for: {bad!r}") as ctx:
                 enforce_english_model_prompts(prompt=bad, negative_prompt="blurry, lowres")
+            self.assertEqual(ctx.exception.field_name, "prompt")
             msg = str(ctx.exception).lower()
             self.assertIn("english", msg)
             self.assertIn("rewrite", msg)
@@ -316,9 +358,17 @@ class PromptPolicyUnitTests(unittest.TestCase):
             "mờ nhòe, mất chân, thừa ngón tay, có chữ",
             "模糊, 水印, 文字",
             "fondo borroso, sin pies",
+            # Italian & Dutch negative prompts
+            "sfocato, piedi tagliati, sfondo complesso",
+            "wazig, slechte kwaliteit, afgesneden voeten",
+            # Mixed English + Italian/Dutch/uncertain negative prompts
+            "blurry, lowres, achtergrond wazig",
+            "blurry, sfocato",
+            "watermark, zonder schaduw",
+            "blurry, blorptax flibber",
         ]
         for bad_neg in bad_negatives:
-            with self.assertRaises(PromptLanguageError) as ctx:
+            with self.assertRaises(PromptLanguageError, msg=f"Expected negative_prompt rejection for: {bad_neg!r}") as ctx:
                 enforce_english_model_prompts(
                     prompt="full-body 2D game knight sprite on pure white background",
                     negative_prompt=bad_neg,
@@ -668,6 +718,22 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             legacy_asset = r_import.json()
             legacy_id = legacy_asset["asset_id"]
 
+            # Approve and export the legacy asset BEFORE replay so we can verify
+            # the old export manifest JSON and exported PNG hashes remain unchanged.
+            legacy_approve = client.post(f"/api/assets/{legacy_id}/approve")
+            self.assertEqual(legacy_approve.status_code, 200)
+            legacy_approved_id = legacy_approve.json()["asset_id"]
+            legacy_export = client.post(f"/api/assets/{legacy_approved_id}/export", json={})
+            self.assertEqual(legacy_export.status_code, 201)
+            export_info = legacy_export.json()
+            legacy_export_id = export_info["export_id"]
+            manifest_before = client.get(f"/api/exports/{legacy_export_id}/manifest").content
+            png_export_before = client.get(f"/api/exports/{legacy_export_id}/png").content
+            manifest_sha_before = hashlib.sha256(manifest_before).hexdigest()
+            png_export_sha_before = hashlib.sha256(png_export_before).hexdigest()
+            self.assertEqual(manifest_sha_before, export_info["manifest_sha256"])
+            self.assertEqual(png_export_sha_before, export_info["png_sha256"])
+
             # Original PNG blob and legacy metadata are preserved verbatim
             blob_resp = client.get(f"/api/assets/{legacy_id}/blob")
             self.assertEqual(blob_resp.status_code, 200)
@@ -704,12 +770,18 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             self.assertIn("Lý Thường Kiệt", replay_payload["prompt"])
             self.assertEqual(replay_payload["negative_prompt"], "blurry, cropped feet, watermark")
 
-            # Original legacy PNG blob & JSON metadata STILL untouched after replay
+            # Original legacy PNG blob, DB metadata, AND old export manifest JSON + PNG hashes STILL untouched after replay
             blob_after = client.get(f"/api/assets/{legacy_id}/blob").content
             self.assertEqual(hashlib.sha256(blob_after).hexdigest(), legacy_sha)
             assets_list = client.get("/api/projects/p_en/assets").json()["assets"]
             orig_row = next(a for a in assets_list if a["asset_id"] == legacy_id)
             self.assertEqual(orig_row["prompt_raw"], legacy_vn_prompt)
+            manifest_after = client.get(f"/api/exports/{legacy_export_id}/manifest").content
+            png_export_after = client.get(f"/api/exports/{legacy_export_id}/png").content
+            self.assertEqual(hashlib.sha256(manifest_after).hexdigest(), manifest_sha_before)
+            self.assertEqual(hashlib.sha256(png_export_after).hexdigest(), png_export_sha_before)
+            manifest_json_after = json.loads(manifest_after.decode("utf-8"))
+            self.assertEqual(manifest_json_after["provenance"]["prompt_raw"], legacy_vn_prompt)
 
     def test_batch_d4_benchmark_enforces_english_before_worker_dispatch(self) -> None:
         sample_png = _make_rgba_png((128, 128))
