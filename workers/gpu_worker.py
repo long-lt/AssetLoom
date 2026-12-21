@@ -51,6 +51,11 @@ from backend.hardware_advisor import (  # noqa: E402
     recommend_models,
 )
 from backend.prompt_policy import validate_model_prompts  # noqa: E402
+from backend.prompt_translator import (  # noqa: E402
+    LocalHttpPromptTranslator,
+    PromptTranslator,
+    translate_model_prompts,
+)
 
 DEFAULT_WORKER_PORT = 18770
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
@@ -217,8 +222,15 @@ def build_concept_kwargs(
 class DiffusersEngine:
     """Lazy pipeline loader driven by prototype.hardware_advisor recommendations."""
 
-    def __init__(self, hw: HardwareProfile) -> None:
+    def __init__(
+        self,
+        hw: HardwareProfile,
+        prompt_translator: Optional[PromptTranslator] = None,
+    ) -> None:
         self.hw = hw
+        self.prompt_translator: Optional[PromptTranslator] = (
+            prompt_translator if prompt_translator is not None else LocalHttpPromptTranslator.from_env()
+        )
         self._lock = threading.Lock()
         self._loaded_key: Optional[Tuple[str, str, str]] = None
         self._pipeline: Any = None
@@ -390,9 +402,17 @@ class DiffusersEngine:
         height: Optional[int] = None,
         steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = validate_model_prompts(
-            prompt=prompt, negative_prompt=negative_prompt, context="diffusers_concept"
+        prompt_raw = prompt
+        neg_raw = negative_prompt
+        prompt, negative_prompt, translation_meta = translate_model_prompts(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            translator=self.prompt_translator,
+            skip_prompt_translation=skip_translation,
+            skip_negative_translation=skip_translation,
+            context="diffusers_concept",
         )
         with self._lock:
             plan = self.resolve_plan(style, model_id=model_id, width=width, height=height, steps=steps)
@@ -436,6 +456,10 @@ class DiffusersEngine:
                 "sampler": "diffusers_default",
                 "scheduler": type(getattr(pipe, "scheduler", None)).__name__ if hasattr(pipe, "scheduler") else None,
                 "negative_prompt": call_kwargs.get("negative_prompt", ""),
+                "negative_prompt_raw": neg_raw,
+                "prompt_raw": prompt_raw,
+                "prompt_effective": prompt,
+                "prompt_translation": translation_meta,
                 "workflow_version": "diffusers_concept_v1",
                 "seed": int(seed),
                 "load_s": load_s,
@@ -458,9 +482,17 @@ class DiffusersEngine:
         seed: int = 42,
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = validate_model_prompts(
-            prompt=prompt, negative_prompt=negative_prompt, context="diffusers_inpaint"
+        prompt_raw = prompt
+        neg_raw = negative_prompt
+        prompt, negative_prompt, translation_meta = translate_model_prompts(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            translator=self.prompt_translator,
+            skip_prompt_translation=skip_translation,
+            skip_negative_translation=skip_translation,
+            context="diffusers_inpaint",
         )
         with self._lock:
             seeded_png = infill_masked_region(
@@ -507,6 +539,10 @@ class DiffusersEngine:
                 "sampler": "diffusers_default",
                 "scheduler": type(getattr(pipe, "scheduler", None)).__name__ if hasattr(pipe, "scheduler") else None,
                 "negative_prompt": inpaint_kwargs.get("negative_prompt", ""),
+                "negative_prompt_raw": neg_raw,
+                "prompt_raw": prompt_raw,
+                "prompt_effective": prompt,
+                "prompt_translation": translation_meta,
                 "workflow_version": "diffusers_inpaint_v1",
                 "seed": int(seed),
                 "load_s": load_s,
@@ -534,7 +570,18 @@ class DiffusersEngine:
         ip_adapter_repo: Optional[str] = None,
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
+        prompt_raw = prompt
+        neg_raw = negative_prompt
+        prompt, negative_prompt, translation_meta = translate_model_prompts(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            translator=self.prompt_translator,
+            skip_prompt_translation=skip_translation,
+            skip_negative_translation=skip_translation,
+            context="diffusers_pose",
+        )
         pose_pos, pose_neg = build_action_pose_prompt(action, prompt, negative_prompt)
         with self._lock:
             master = Image.open(io.BytesIO(master_png)).convert("RGB")
@@ -605,6 +652,10 @@ class DiffusersEngine:
                 "sampler": "diffusers_default",
                 "scheduler": type(getattr(pipe, "scheduler", None)).__name__ if hasattr(pipe, "scheduler") else None,
                 "negative_prompt": pose_kwargs.get("negative_prompt", ""),
+                "negative_prompt_raw": neg_raw,
+                "prompt_raw": prompt_raw,
+                "prompt_effective": prompt,
+                "prompt_translation": translation_meta,
                 "workflow_version": "diffusers_pose_v2",
                 "seed": int(seed),
                 "load_s": load_s,
@@ -639,10 +690,14 @@ class ComfyUILocalEngine:
         hw: HardwareProfile,
         comfyui_url: str,
         checkpoint_name: Optional[str] = None,
+        prompt_translator: Optional[PromptTranslator] = None,
     ) -> None:
         self.hw = hw
         self.comfyui_url = comfyui_url.rstrip("/")
         self.checkpoint_name = checkpoint_name
+        self.prompt_translator: Optional[PromptTranslator] = (
+            prompt_translator if prompt_translator is not None else LocalHttpPromptTranslator.from_env()
+        )
         self._lock = threading.Lock()
         self._loaded_checkpoint: Optional[str] = None
 
@@ -860,9 +915,17 @@ class ComfyUILocalEngine:
         height: Optional[int] = None,
         steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = validate_model_prompts(
-            prompt=prompt, negative_prompt=negative_prompt, context="comfyui_concept"
+        prompt_raw = prompt
+        neg_raw = negative_prompt
+        prompt, negative_prompt, translation_meta = translate_model_prompts(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            translator=self.prompt_translator,
+            skip_prompt_translation=skip_translation,
+            skip_negative_translation=skip_translation,
+            context="comfyui_concept",
         )
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
@@ -913,6 +976,10 @@ class ComfyUILocalEngine:
                 "sampler": "euler",
                 "scheduler": "normal",
                 "negative_prompt": negative_prompt,
+                "negative_prompt_raw": neg_raw,
+                "prompt_raw": prompt_raw,
+                "prompt_effective": prompt,
+                "prompt_translation": translation_meta,
                 "workflow_version": "comfyui_concept_v1",
                 "seed": int(seed),
                 "load_s": elapsed_s if is_cold else 0.0,
@@ -935,9 +1002,17 @@ class ComfyUILocalEngine:
         seed: int = 42,
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = validate_model_prompts(
-            prompt=prompt, negative_prompt=negative_prompt, context="comfyui_inpaint"
+        prompt_raw = prompt
+        neg_raw = negative_prompt
+        prompt, negative_prompt, translation_meta = translate_model_prompts(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            translator=self.prompt_translator,
+            skip_prompt_translation=skip_translation,
+            skip_negative_translation=skip_translation,
+            context="comfyui_inpaint",
         )
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
@@ -1005,6 +1080,10 @@ class ComfyUILocalEngine:
                 "sampler": "euler",
                 "scheduler": "normal",
                 "negative_prompt": negative_prompt,
+                "negative_prompt_raw": neg_raw,
+                "prompt_raw": prompt_raw,
+                "prompt_effective": prompt,
+                "prompt_translation": translation_meta,
                 "workflow_version": "comfyui_inpaint_latent_mask_v2",
                 "seed": int(seed),
                 "load_s": elapsed_s if is_cold else 0.0,
@@ -1105,7 +1184,18 @@ class ComfyUILocalEngine:
         ip_adapter_repo: Optional[str] = None,
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
+        skip_translation: bool = False,
     ) -> Dict[str, Any]:
+        prompt_raw = prompt
+        neg_raw = negative_prompt
+        prompt, negative_prompt, translation_meta = translate_model_prompts(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            translator=self.prompt_translator,
+            skip_prompt_translation=skip_translation,
+            skip_negative_translation=skip_translation,
+            context="comfyui_pose",
+        )
         pose_prompt, pose_negative = build_action_pose_prompt(action, prompt, negative_prompt)
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
@@ -1357,6 +1447,7 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     height=body.get("height"),
                     steps=body.get("steps"),
                     guidance_scale=float(body["guidance_scale"]) if body.get("guidance_scale") is not None else None,
+                    skip_translation=bool(body.get("skip_translation", False)),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
@@ -1389,6 +1480,7 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     seed=int(body.get("seed", 42)),
                     model_id=body.get("model_id"),
                     steps=body.get("steps"),
+                    skip_translation=bool(body.get("skip_translation", False)),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
@@ -1420,6 +1512,7 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     ip_adapter_repo=body.get("ip_adapter_repo"),
                     ip_adapter_weight=body.get("ip_adapter_weight"),
                     ip_adapter_scale=float(body.get("ip_adapter_scale", 0.6)),
+                    skip_translation=bool(body.get("skip_translation", False)),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

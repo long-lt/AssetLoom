@@ -718,7 +718,7 @@ class AssetLoomStore:
         manifest_path = out_dir / f"{asset['asset_id']}.manifest.json"
 
         gen_params = asset.get("generation_params") or {}
-        raw_provenance = {
+        raw_provenance: Dict[str, Any] = {
             "prompt_raw": asset["prompt_raw"],
             "prompt_sent": asset["prompt_sent"],
             "negative_prompt": str(gen_params.get("negative_prompt", "")),
@@ -727,6 +727,20 @@ class AssetLoomStore:
             "model": asset["model"],
             "parent_version_id": asset["parent_version_id"],
         }
+        if "negative_prompt_raw" in gen_params:
+            raw_provenance["negative_prompt_raw"] = str(gen_params.get("negative_prompt_raw", ""))
+        extra_meta: Dict[str, Any] = {
+            "export_id": export_id,
+            "project_id": asset["project_id"],
+            "character_id": asset.get("character_id"),
+            "asset_id": asset["asset_id"],
+            "master_rev": asset["master_rev"],
+            "master_sha256": asset["master_sha256"],
+            "pivot": {"x": pivot[0], "y": pivot[1]},
+            "provenance": raw_provenance,
+        }
+        if isinstance(gen_params.get("prompt_translation"), dict):
+            extra_meta["prompt_translation"] = gen_params["prompt_translation"]
         replay_meta = build_replay_provenance(
             prompt_raw=asset["prompt_raw"],
             prompt_sent=asset["prompt_sent"],
@@ -742,16 +756,7 @@ class AssetLoomStore:
             provider=str(asset["provider"]),
             precision=gen_params.get("precision"),
             workflow_version=str(gen_params.get("workflow_version") or f"{asset['provider']}_{asset['kind']}_v1"),
-            extra={
-                "export_id": export_id,
-                "project_id": asset["project_id"],
-                "character_id": asset.get("character_id"),
-                "asset_id": asset["asset_id"],
-                "master_rev": asset["master_rev"],
-                "master_sha256": asset["master_sha256"],
-                "pivot": {"x": pivot[0], "y": pivot[1]},
-                "provenance": raw_provenance,
-            },
+            extra=extra_meta,
         )
         safe_provenance = replay_meta["provenance"]
         embedded_png = embed_png_metadata(raw, replay_meta)

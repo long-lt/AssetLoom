@@ -46,6 +46,11 @@ from backend.prompt_policy import (
     prepare_replay_prompts,
     validate_model_prompts,
 )
+from backend.prompt_translator import (
+    LocalHttpPromptTranslator,
+    PromptTranslator,
+    translate_model_prompts,
+)
 from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
 from backend.storage import AssetLoomStore, SAFE_ID_RE, verify_outside_mask_preserved
 
@@ -258,11 +263,15 @@ def create_app(
     data_dir: Optional[Path] = None,
     gpu_worker_url: Optional[str] = None,
     gpu_worker_token: Optional[str] = None,
+    prompt_translator: Optional[PromptTranslator] = None,
 ) -> FastAPI:
     resolved_dir = Path(data_dir or os.environ.get("ASSETLOOM_DATA_DIR", ".local-reference/phase1-data"))
     worker_url = (gpu_worker_url or os.environ.get("ASSETLOOM_GPU_WORKER_URL", "http://127.0.0.1:18770")).rstrip("/")
     raw_tok = gpu_worker_token if gpu_worker_token is not None else os.environ.get("ASSETLOOM_WORKER_TOKEN")
     worker_token: Optional[str] = raw_tok.strip() if raw_tok and raw_tok.strip() else None
+    active_translator: Optional[PromptTranslator] = (
+        prompt_translator if prompt_translator is not None else LocalHttpPromptTranslator.from_env()
+    )
 
     store = AssetLoomStore(resolved_dir)
     store.mark_interrupted_jobs_failed()
@@ -302,7 +311,17 @@ def create_app(
                     )
         return await call_next(request)
 
-    def _run_job_background(job_id: str, project: Dict[str, Any], req: JobCreateRequest) -> None:
+    def _run_job_background(
+        job_id: str,
+        project: Dict[str, Any],
+        req: JobCreateRequest,
+        *,
+        skip_prompt_translation: bool = False,
+        skip_negative_translation: bool = False,
+        append_style_keywords: bool = True,
+        original_prompt_raw: Optional[str] = None,
+        original_negative_raw: Optional[str] = None,
+    ) -> None:
         try:
             current_job = store.get_job(job_id)
             if current_job["status"] == "cancelled":
@@ -312,15 +331,22 @@ def create_app(
         running = store.update_job(job_id, status="running")
         broker.publish("job_updated", running)
         try:
-            prompt_sent = (
-                f"{req.prompt}, {project['style_keywords']}".strip(", ")
-                if project["style_keywords"]
-                else req.prompt
-            )
-            prompt_sent, neg_sent = validate_model_prompts(
-                prompt=prompt_sent,
+            translated_prompt, neg_sent, translation_meta = translate_model_prompts(
+                prompt=req.prompt,
                 negative_prompt=req.negative_prompt,
+                translator=active_translator,
+                skip_prompt_translation=skip_prompt_translation,
+                skip_negative_translation=skip_negative_translation,
                 context=req.job_type,
+            )
+            prompt_sent = (
+                f"{translated_prompt}, {project['style_keywords']}".strip(", ")
+                if append_style_keywords and project["style_keywords"]
+                else translated_prompt
+            )
+            stored_prompt_raw = original_prompt_raw if original_prompt_raw is not None else req.prompt
+            stored_negative_raw = (
+                original_negative_raw if original_negative_raw is not None else req.negative_prompt
             )
             if req.job_type == "concept":
                 res = _call_worker_json(
@@ -328,6 +354,7 @@ def create_app(
                     {
                         "prompt": prompt_sent,
                         "negative_prompt": neg_sent,
+                        "skip_translation": True,
                         "style": req.style,
                         "seed": req.seed,
                         "model_id": req.model_id,
@@ -343,13 +370,15 @@ def create_app(
                     character_id=req.character_id,
                     kind="concept",
                     png_bytes=png_bytes,
-                    prompt_raw=req.prompt,
+                    prompt_raw=stored_prompt_raw,
                     prompt_sent=prompt_sent,
                     seed=int(res["seed"]),
                     provider=str(res["provider"]),
                     model=str(res["model"]),
                     generation_params={
-                        "negative_prompt": res.get("negative_prompt", req.negative_prompt),
+                        "negative_prompt_raw": stored_negative_raw,
+                        "negative_prompt": res.get("negative_prompt", neg_sent),
+                        "prompt_translation": translation_meta,
                         "sampler": res.get("sampler"),
                         "scheduler": res.get("scheduler"),
                         "steps": res.get("steps", req.steps),
@@ -386,6 +415,7 @@ def create_app(
                         "action": req.action,
                         "prompt": prompt_sent,
                         "negative_prompt": neg_sent,
+                        "skip_translation": True,
                         "style": req.style,
                         "seed": req.seed,
                         "strength": req.strength,
@@ -405,7 +435,7 @@ def create_app(
                     character_id=req_cid or master.get("character_id"),
                     kind="pose",
                     png_bytes=pose_png,
-                    prompt_raw=req.prompt,
+                    prompt_raw=stored_prompt_raw,
                     prompt_sent=res.get("pose_prompt_used") or prompt_sent,
                     seed=int(res["seed"]),
                     provider=str(res["provider"]),
@@ -416,7 +446,9 @@ def create_app(
                     master_rev=master["master_rev"],
                     master_sha256=master["master_sha256"],
                     generation_params={
-                        "negative_prompt": res.get("negative_prompt", req.negative_prompt),
+                        "negative_prompt_raw": stored_negative_raw,
+                        "negative_prompt": res.get("negative_prompt", neg_sent),
+                        "prompt_translation": translation_meta,
                         "sampler": res.get("sampler"),
                         "scheduler": res.get("scheduler"),
                         "steps": res.get("steps", req.steps),
@@ -456,6 +488,7 @@ def create_app(
                         "feather_px": req.feather_px,
                         "prompt": prompt_sent,
                         "negative_prompt": neg_sent,
+                        "skip_translation": True,
                         "style": req.style,
                         "seed": req.seed,
                         "model_id": req.model_id,
@@ -473,7 +506,7 @@ def create_app(
                     character_id=req.character_id or src.get("character_id"),
                     kind="edit",
                     png_bytes=edited_png,
-                    prompt_raw=req.prompt,
+                    prompt_raw=stored_prompt_raw,
                     prompt_sent=prompt_sent,
                     seed=int(res["seed"]),
                     provider=str(res["provider"]),
@@ -484,7 +517,9 @@ def create_app(
                     master_rev=src["master_rev"],
                     master_sha256=src["master_sha256"],
                     generation_params={
-                        "negative_prompt": res.get("negative_prompt", req.negative_prompt),
+                        "negative_prompt_raw": stored_negative_raw,
+                        "negative_prompt": res.get("negative_prompt", neg_sent),
+                        "prompt_translation": translation_meta,
                         "sampler": res.get("sampler"),
                         "scheduler": res.get("scheduler"),
                         "steps": res.get("steps", req.steps),
@@ -1137,6 +1172,48 @@ def create_app(
             mask_box=asset.get("mask_box") if job_type == "inpaint" else None,
             feather_px=int(asset.get("feather_px") or 0),
         )
+        prev_trans = (
+            png_prov.get("prompt_translation")
+            if isinstance(png_prov, dict) and isinstance(png_prov.get("prompt_translation"), dict)
+            else gen_params.get("prompt_translation")
+        )
+        already_translated_prompt = bool(
+            req.prompt_override is None
+            and (
+                (isinstance(prev_trans, dict) and prev_trans.get("prompt_translated"))
+                or (
+                    asset.get("prompt_sent")
+                    and asset.get("prompt_raw")
+                    and asset["prompt_sent"] != asset["prompt_raw"]
+                )
+            )
+        )
+        already_translated_neg = bool(
+            req.negative_prompt_override is None
+            and (
+                (isinstance(prev_trans, dict) and prev_trans.get("negative_prompt_translated"))
+                or (
+                    gen_params.get("negative_prompt")
+                    and gen_params.get("negative_prompt_raw")
+                    and gen_params["negative_prompt"] != gen_params["negative_prompt_raw"]
+                )
+            )
+        )
+        orig_raw_prompt = (
+            req.prompt_override
+            if req.prompt_override is not None
+            else str(
+                (prov_source.get("effective_prompts") or {}).get("prompt_raw")
+                or asset["prompt_raw"]
+                or replay_prompt
+            )
+        )
+        orig_raw_neg = (
+            req.negative_prompt_override
+            if req.negative_prompt_override is not None
+            else str(gen_params.get("negative_prompt_raw") or replay_neg)
+        )
+
         job = store.create_job(
             asset["project_id"],
             job_req.job_type,
@@ -1144,7 +1221,17 @@ def create_app(
             character_id=asset.get("character_id"),
         )
         broker.publish("job_updated", job)
-        job_executor.submit(_run_job_background, job["job_id"], proj, job_req)
+        job_executor.submit(
+            _run_job_background,
+            job["job_id"],
+            proj,
+            job_req,
+            skip_prompt_translation=already_translated_prompt,
+            skip_negative_translation=already_translated_neg,
+            append_style_keywords=(req.prompt_override is not None),
+            original_prompt_raw=orig_raw_prompt,
+            original_negative_raw=orig_raw_neg,
+        )
         return job
 
     @app.post("/api/projects/{project_id}/jobs", status_code=202)

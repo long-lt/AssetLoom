@@ -121,8 +121,10 @@ $env:HF_HUB_DISABLE_IMPLICIT_TOKEN = "1"
 - **Chuẩn UTF-8 trên Windows**:
   - PowerShell 5.1 và Python trên Windows có thể mặc định dùng bảng mã ANSI/OEM cũ nếu không bật chế độ UTF-8.
   - `scripts/assetloom-win.ps1` và CI Windows đặt sẵn `PYTHONUTF8=1` và `PYTHONIOENCODING=utf-8`; toàn bộ manifest JSON được đọc/ghi rõ ràng với `encoding="utf-8"`, còn provenance nhúng trong ảnh PNG dùng chuẩn chunk **`iTXt` (UTF-8)** giúp ký tự tiếng Việt có dấu đi qua vòng lặp xuất–đọc nguyên vẹn trên Windows, macOS và Linux.
-- **Prompt mặc định & truyền nguyên văn (`backend/prompt_policy.py`)**:
-  - Toàn bộ template tích hợp sẵn và prompt/negative prompt mặc định của hệ thống được viết bằng tiếng Anh; prompt và negative prompt của người dùng ở bất kỳ ngôn ngữ nào đều được truyền nguyên văn (verbatim) sang ComfyUI, Diffusers và luồng replay mà không chặn ngôn ngữ hay tự dịch, chỉ kiểm tra kiểu dữ liệu, độ dài và ký tự an toàn thông thường. Metadata PNG và JSON cũ được bảo toàn nguyên vẹn.
+- **Prompt mặc định tiếng Anh & dịch tự động cục bộ (`backend/prompt_policy.py`, `backend/prompt_translator.py`)**:
+  - Toàn bộ template tích hợp sẵn và prompt/negative prompt mặc định của hệ thống viết bằng tiếng Anh; prompt tiếng Anh của người dùng được giữ nguyên không gọi bộ dịch.
+  - Khi cấu hình bộ dịch cục bộ qua `ASSETLOOM_TRANSLATOR_URL` (chỉ chấp nhận loopback `127.0.0.1`/`localhost`/`::1`, hỗ trợ `/translate`, `/v1/chat/completions`, `/api/generate`, không gửi ra ngoài và không tự tải model), prompt không phải tiếng Anh được tự động dịch sang tiếng Anh trước khi gửi tới ComfyUI/Diffusers, bảo vệ tên riêng (ví dụ `Lý Thường Kiệt`) và cú pháp prompt (`<lora:...>`, `embedding:...`, `BREAK`, `(text:1.2)`, `#hex`), đồng thời lưu riêng bản gốc (`prompt_raw`, `negative_prompt_raw`) và bản thực gửi (`prompt_sent`, `negative_prompt`).
+  - **Fail-open & chống dịch kép khi replay**: nếu chưa cấu hình bộ dịch, gặp timeout hoặc lỗi, hệ thống gửi nguyên văn bản gốc và không chặn job; luồng replay giữ nguyên metadata PNG/JSON/export cũ và không dịch lại lần hai đối với prompt đã có bản dịch thực gửi.
 
 ## Tài liệu tham chiếu
 
