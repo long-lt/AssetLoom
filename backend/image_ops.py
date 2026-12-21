@@ -335,6 +335,43 @@ def cutout_solid_background(
 
     arr[visited, 3] = 0
 
+    # Clean tiny disconnected 1-16px VAE corner/border decoding speckles without
+    # touching any real foreground silhouette connected to the image edge.
+    max_speckle_px = 16
+    fg_alpha = arr[:, :, 3] > 0
+    border_checked = np.zeros((h, w), dtype=bool)
+    border_coords = (
+        [(0, x) for x in range(w)]
+        + [(h - 1, x) for x in range(w)]
+        + [(y, 0) for y in range(1, h - 1)]
+        + [(y, w - 1) for y in range(1, h - 1)]
+    )
+    for by, bx in border_coords:
+        if not fg_alpha[by, bx] or border_checked[by, bx]:
+            continue
+        comp: list[Tuple[int, int]] = []
+        sq: deque[Tuple[int, int]] = deque([(by, bx)])
+        border_checked[by, bx] = True
+        too_large = False
+        while sq:
+            cy, cx = sq.popleft()
+            comp.append((cy, cx))
+            if len(comp) > max_speckle_px:
+                too_large = True
+                break
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    ny, nx = cy + dy, cx + dx
+                    if 0 <= ny < h and 0 <= nx < w and fg_alpha[ny, nx] and not border_checked[ny, nx]:
+                        border_checked[ny, nx] = True
+                        sq.append((ny, nx))
+        if not too_large:
+            for cy, cx in comp:
+                arr[cy, cx, 3] = 0
+                fg_alpha[cy, cx] = False
+
     if despill_green:
         r = arr[:, :, 0].astype(np.int16)
         g = arr[:, :, 1].astype(np.int16)

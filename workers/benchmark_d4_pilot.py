@@ -40,9 +40,10 @@ from backend.qa_metrics import evaluate_asset_qa  # noqa: E402
 VALID_HUMAN_VERDICTS = {"pending", "approved", "rejected"}
 
 D4_NEGATIVE_PROMPT = (
-    "card frame, border, UI frame, decorative frame, arch, scenery, complex background, "
-    "cropped legs, cut off feet, close up, waist up, portrait, multiple characters, "
-    "text, watermark, signature, blurry, lowres, deformed"
+    "backdrop, circle behind character, aura, halo, ground shadow, cast shadow, drop shadow, "
+    "pedestal, platform, floor, card frame, border, UI frame, decorative frame, arch, scenery, "
+    "complex background, cropped legs, cut off feet, close up, waist up, portrait, zoomed in, "
+    "multiple characters, text, watermark, signature, blurry, lowres, deformed"
 )
 
 D4_BENCHMARK_CASES: List[Dict[str, str]] = [
@@ -50,9 +51,9 @@ D4_BENCHMARK_CASES: List[Dict[str, str]] = [
         "style": "cel_shading",
         "label": "Cartoon Cel-Shading (viền dày)",
         "prompt": (
-            "isolated 2D mobile game character sprite, full body head to toe with boots visible, "
-            "centered with generous empty white margin around entire figure, knight hero in silver and red armor, "
-            "bold black ink outline, flat cel-shaded colors, plain solid pure white background"
+            "wide shot, small isolated full-body 2D mobile game character sprite centered inside a vast empty pure white background, "
+            "large blank white margin on all four sides, head to toe with boots fully visible, no backdrop, no ground shadow, "
+            "knight hero in silver and red armor holding sword, bold black ink outline, flat cel-shaded colors"
         ),
         "inpaint_prompt": "glowing golden emblem on chest armor, bold black ink outline, flat cel-shaded colors",
         "pose_action": "attack",
@@ -61,9 +62,9 @@ D4_BENCHMARK_CASES: List[Dict[str, str]] = [
         "style": "painterly",
         "label": "Vẽ tay Painterly (viền mảnh, bóng mềm)",
         "prompt": (
-            "isolated 2D mobile game character sprite, full body head to toe with boots and feet fully visible, "
-            "centered with generous empty white margin around entire figure, Vietnamese historical general in teal and bronze armor holding sword, "
-            "hand-painted painterly illustration, fine linework, soft lighting, plain solid pure white background"
+            "wide shot, small isolated full-body 2D mobile game character sprite centered inside a vast empty pure white background, "
+            "large blank white margin on all four sides, head to toe with boots fully visible, no backdrop, no ground shadow, "
+            "Vietnamese historical general in teal and bronze armor holding sword, hand-painted painterly illustration, fine linework, soft lighting"
         ),
         "inpaint_prompt": "ornate golden dragon crest on chest armor, hand-painted painterly style",
         "pose_action": "attack",
@@ -72,9 +73,9 @@ D4_BENCHMARK_CASES: List[Dict[str, str]] = [
         "style": "chibi",
         "label": "Chibi (tỉ lệ 2-3 đầu)",
         "prompt": (
-            "isolated 2D mobile game character sprite, full body head to toe with small boots fully visible, "
-            "centered with generous empty white margin around entire figure, 2-head chibi archer heroine holding bow, "
-            "oversized head, cute expressive eyes, clean readable silhouette, plain solid pure white background"
+            "wide shot, small isolated full-body 2D mobile game character sprite centered inside a vast empty pure white background, "
+            "large blank white margin on all four sides, head to toe with small boots fully visible, no backdrop, no ground shadow, "
+            "2-head chibi archer heroine holding compact bow, oversized head, cute expressive eyes, clean readable silhouette"
         ),
         "inpaint_prompt": "bright emerald gem brooch on chest tunic, chibi 2D game art style",
         "pose_action": "attack",
@@ -240,7 +241,9 @@ def run_d4_benchmark(
     target_cell_px: int = 256,
     seed: int = 101,
     model_id: Optional[str] = None,
-    pose_strength: float = 0.68,
+    width: Optional[int] = 1024,
+    height: Optional[int] = 1024,
+    pose_strength: float = 0.72,
     min_pose_iou: float = 0.25,
     max_pose_iou: float = 0.90,
     min_pose_embedding: float = 0.70,
@@ -278,6 +281,10 @@ def run_d4_benchmark(
                 "style": style,
                 "seed": seed,
             }
+            if width is not None:
+                c_payload["width"] = int(width)
+            if height is not None:
+                c_payload["height"] = int(height)
             if model_id:
                 c_payload["model_id"] = model_id
             res = _http_json(f"{base_url}/generate/concept", c_payload)
@@ -289,14 +296,17 @@ def run_d4_benchmark(
 
             master_im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
             w, h = master_im.size
-            mask_box = (int(w * 0.28), int(h * 0.30), int(w * 0.72), int(h * 0.60))
+            if style == "chibi":
+                mask_box = (int(w * 0.36), int(h * 0.50), int(w * 0.64), int(h * 0.72))
+            else:
+                mask_box = (int(w * 0.36), int(h * 0.28), int(w * 0.64), int(h * 0.52))
 
             # 2. Masked Inpaint Edit (strict outside-mask preservation check)
             inp_payload: Dict[str, Any] = {
                 "image_b64": res["image_b64"],
                 "mask_box": list(mask_box),
                 "feather_px": 4,
-                "prompt": f"{case['prompt']}, {case['inpaint_prompt']}",
+                "prompt": f"{case['inpaint_prompt']}, {case['prompt']}",
                 "negative_prompt": D4_NEGATIVE_PROMPT,
                 "style": style,
                 "seed": seed + 1,
@@ -508,7 +518,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--cell-px", type=int, default=256)
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--model-id", default=None)
-    parser.add_argument("--pose-strength", type=float, default=0.68)
+    parser.add_argument("--width", type=int, default=1024)
+    parser.add_argument("--height", type=int, default=1024)
+    parser.add_argument("--pose-strength", type=float, default=0.72)
     parser.add_argument("--max-pose-iou", type=float, default=0.90)
     parser.add_argument("--min-pose-iou", type=float, default=0.25)
     parser.add_argument("--min-pose-embedding", type=float, default=0.70)
@@ -528,6 +540,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         target_cell_px=args.cell_px,
         seed=args.seed,
         model_id=args.model_id,
+        width=args.width,
+        height=args.height,
         pose_strength=args.pose_strength,
         min_pose_iou=args.min_pose_iou,
         max_pose_iou=args.max_pose_iou,

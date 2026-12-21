@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 from backend.image_ops import (  # noqa: E402
     build_mask,
     composite_with_mask,
+    cutout_solid_background,
     infill_masked_region,
 )
 from prototype.hardware_advisor import (  # noqa: E402
@@ -762,12 +763,11 @@ class ComfyUILocalEngine:
     ) -> Dict[str, Any]:
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
-            seeded_png = infill_masked_region(
-                original_png, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
-            )
-            orig = Image.open(io.BytesIO(seeded_png)).convert("RGB")
+            orig = Image.open(io.BytesIO(original_png)).convert("RGB")
+            orig_buf = io.BytesIO()
+            orig.save(orig_buf, format="PNG")
             plan = self.resolve_plan(style, model_id=ckpt, width=orig.width, height=orig.height, steps=steps)
-            uploaded = self._upload_image(seeded_png, f"inpaint_{seed}.png")
+            uploaded = self._upload_image(orig_buf.getvalue(), f"inpaint_{seed}.png")
             workflow = {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
@@ -818,6 +818,74 @@ class ComfyUILocalEngine:
                 "image_b64": base64.b64encode(final_png).decode("ascii"),
             }
 
+    def _build_pose_prior_init(
+        self,
+        master_png: bytes,
+        action: str,
+        reference_frame_png: Optional[bytes] = None,
+    ) -> Image.Image:
+        """Build a clean, centered, action-tilted init image to break static standing latents."""
+        master_rgb = Image.open(io.BytesIO(master_png)).convert("RGB")
+        w, h = master_rgb.size
+        if reference_frame_png is not None:
+            ref_im = Image.open(io.BytesIO(reference_frame_png)).convert("RGB")
+            if ref_im.size != (w, h):
+                ref_im = ref_im.resize((w, h), Image.Resampling.LANCZOS)
+            return Image.blend(master_rgb, ref_im, alpha=0.25)
+
+        try:
+            cut_bytes = cutout_solid_background(master_png, tolerance=42.0, despill_green=False)
+            cut_im = Image.open(io.BytesIO(cut_bytes)).convert("RGBA")
+            bbox = cut_im.getbbox()
+        except Exception:
+            bbox = None
+
+        if not bbox:
+            return master_rgb
+
+        # Estimate border background color from master image
+        border_samples = [
+            master_rgb.getpixel((0, 0)),
+            master_rgb.getpixel((w - 1, 0)),
+            master_rgb.getpixel((0, h - 1)),
+            master_rgb.getpixel((w - 1, h - 1)),
+        ]
+        bg_rgb = tuple(int(round(sum(p[c] for p in border_samples) / 4.0)) for c in range(3))
+
+        fg = cut_im.crop(bbox)
+        act = action.lower().strip()
+        if act in {"hit", "hurt", "stagger", "death"}:
+            angle, shift_x_frac, shift_y_frac = 14.0, -0.04, 0.02
+        elif act in {"jump", "victory", "cast"}:
+            angle, shift_x_frac, shift_y_frac = -8.0, 0.02, -0.05
+        else:
+            # attack / slash / skill: forward lunge tilt
+            angle, shift_x_frac, shift_y_frac = -14.0, 0.04, 0.01
+
+        tilted = fg.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+        tb = tilted.getbbox()
+        if tb:
+            tilted = tilted.crop(tb)
+
+        # Preserve character scale while keeping safe margin away from canvas edges
+        max_w = max(16, int(w * 0.84))
+        max_h = max(16, int(h * 0.84))
+        scale = min(max_w / max(1, tilted.width), max_h / max(1, tilted.height), 1.0)
+        new_w = max(1, int(round(tilted.width * scale)))
+        new_h = max(1, int(round(tilted.height * scale)))
+        if (new_w, new_h) != tilted.size:
+            tilted = tilted.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        canvas = Image.new("RGBA", (w, h), (*bg_rgb, 255))
+        margin_x = max(2, int(w * 0.06))
+        margin_y = max(2, int(h * 0.06))
+        paste_x = int(round((w - new_w) / 2.0 + w * shift_x_frac))
+        paste_y = int(round((h - new_h) / 2.0 + h * shift_y_frac))
+        paste_x = max(margin_x, min(w - new_w - margin_x, paste_x))
+        paste_y = max(margin_y, min(h - new_h - margin_y, paste_y))
+        canvas.alpha_composite(tilted, (paste_x, paste_y))
+        return canvas.convert("RGB")
+
     def generate_pose(
         self,
         *,
@@ -827,7 +895,7 @@ class ComfyUILocalEngine:
         negative_prompt: str = "",
         style: str = "cel_shading",
         seed: int = 42,
-        strength: float = 0.65,
+        strength: float = 0.76,
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
         reference_frame_png: Optional[bytes] = None,
@@ -838,25 +906,25 @@ class ComfyUILocalEngine:
         del ip_adapter_repo, ip_adapter_weight, ip_adapter_scale
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
-            master = Image.open(io.BytesIO(master_png)).convert("RGB")
-            init_img = master
-            if reference_frame_png is not None:
-                ref_im = Image.open(io.BytesIO(reference_frame_png)).convert("RGB")
-                if ref_im.size != master.size:
-                    ref_im = ref_im.resize(master.size, Image.Resampling.LANCZOS)
-                init_img = Image.blend(master, ref_im, alpha=0.25)
+            init_img = self._build_pose_prior_init(
+                master_png, action=action, reference_frame_png=reference_frame_png
+            )
             init_buf = io.BytesIO()
             init_img.save(init_buf, format="PNG")
             uploaded = self._upload_image(init_buf.getvalue(), f"pose_master_{seed}.png")
-            plan = self.resolve_plan(style, model_id=ckpt, width=master.width, height=master.height, steps=steps)
+            plan = self.resolve_plan(style, model_id=ckpt, width=init_img.width, height=init_img.height, steps=steps)
             pose_prompt = (
-                f"{prompt}, dynamic {action} action pose in mid-motion, "
-                "clear weapon swing and body lean, keep exact same character identity, colors and outfit"
+                f"dynamic {action} action pose in mid-motion, lunging forward with raised weapon swing, "
+                f"asymmetric bent legs and leaning torso, wide empty pure white margin around entire figure, "
+                f"{prompt}, keep exact same character identity, colors and outfit"
+            )
+            pose_negative = (
+                f"standing still, static neutral pose, symmetrical standing stance, {negative_prompt}".strip(", ")
             )
             workflow = {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_prompt, "clip": ["1", 1]}},
-                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_negative, "clip": ["1", 1]}},
                 "4": {"class_type": "LoadImage", "inputs": {"image": uploaded}},
                 "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
                 "6": {
@@ -864,7 +932,7 @@ class ComfyUILocalEngine:
                     "inputs": {
                         "seed": int(seed),
                         "steps": plan["steps"],
-                        "cfg": 6.0,
+                        "cfg": 6.5,
                         "sampler_name": "euler",
                         "scheduler": "normal",
                         "denoise": float(strength),

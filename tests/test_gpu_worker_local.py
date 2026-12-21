@@ -13,7 +13,8 @@ from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw
 
-from backend.image_ops import verify_outside_mask_preserved
+from backend.image_ops import cutout_solid_background, verify_outside_mask_preserved
+from backend.qa_metrics import evaluate_asset_qa
 from workers.benchmark_d4_pilot import evaluate_g0_case_verdict, main as g0_main, run_d4_benchmark
 from workers.gpu_worker import GPUWorkerHTTPServer
 
@@ -425,6 +426,29 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
             worker.server_close()
             fake_comfy.shutdown()
             fake_comfy.server_close()
+
+    def test_cutout_cleans_vae_corner_speckle_but_preserves_real_edge_touch(self) -> None:
+        # 1. Centered sprite with 2px disconnected VAE corner speckle at (0, 63) & (1, 63)
+        im_speckle = Image.new("RGBA", (64, 64), (255, 255, 255, 255))
+        ImageDraw.Draw(im_speckle).rectangle((18, 12, 46, 52), fill=(45, 95, 160, 255))
+        im_speckle.putpixel((0, 63), (155, 255, 245, 255))
+        im_speckle.putpixel((1, 63), (155, 255, 245, 255))
+        buf1 = io.BytesIO()
+        im_speckle.save(buf1, format="PNG")
+        cut1 = cutout_solid_background(buf1.getvalue(), tolerance=42.0, despill_green=True)
+        qa1 = evaluate_asset_qa(cut1)
+        self.assertFalse(qa1["touches_edge"])
+        self.assertTrue(qa1["passed"])
+
+        # 2. Real sprite touching the left edge MUST still fail strict edge QA
+        im_edge = Image.new("RGBA", (64, 64), (255, 255, 255, 255))
+        ImageDraw.Draw(im_edge).rectangle((0, 12, 46, 52), fill=(45, 95, 160, 255))
+        buf2 = io.BytesIO()
+        im_edge.save(buf2, format="PNG")
+        cut2 = cutout_solid_background(buf2.getvalue(), tolerance=42.0, despill_green=True)
+        qa2 = evaluate_asset_qa(cut2)
+        self.assertTrue(qa2["touches_edge"])
+        self.assertFalse(qa2["passed"])
 
 
 if __name__ == "__main__":
