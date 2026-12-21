@@ -29,6 +29,13 @@ from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Re
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.hardware_advisor import (
+    HardwareProfile,
+    SUPPORTED_STYLES,
+    probe_hardware,
+    recommend_models,
+    style_from_profile_id,
+)
 from backend.image_ops import cutout_solid_background, recolor_by_palette
 from backend.phase4_6 import (
     export_nine_slice_ui,
@@ -37,13 +44,6 @@ from backend.phase4_6 import (
 )
 from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
 from backend.storage import AssetLoomStore, SAFE_ID_RE, verify_outside_mask_preserved
-from prototype.hardware_advisor import (
-    HardwareProfile,
-    SUPPORTED_STYLES,
-    probe_hardware,
-    recommend_models,
-    style_from_profile_id,
-)
 
 
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
@@ -51,31 +51,41 @@ MAX_B64_IMAGE_LEN = 44_000_000  # ~32 MiB decoded PNG
 
 
 class EventBroker:
-    """In-process pub/sub fan-out for SSE subscribers."""
+    """Thread-safe async pub/sub fan-out for SSE subscribers without busy-polling."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._subscribers: List[queue.Queue[Dict[str, Any]]] = []
+        self._subscribers: List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]] = []
+
+    @staticmethod
+    def _enqueue(q: asyncio.Queue[Dict[str, Any]], msg: Dict[str, Any]) -> None:
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            pass
 
     def publish(self, event: str, data: Dict[str, Any]) -> None:
         msg = {"event": event, "data": data}
         with self._lock:
-            for sub in list(self._subscribers):
-                try:
-                    sub.put_nowait(msg)
-                except queue.Full:
-                    pass
+            subs = list(self._subscribers)
+        for loop, q in subs:
+            try:
+                loop.call_soon_threadsafe(self._enqueue, q, msg)
+            except RuntimeError:
+                pass
 
-    def subscribe(self) -> queue.Queue[Dict[str, Any]]:
-        q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=100)
+    def subscribe(self) -> Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=100)
+        sub = (loop, q)
         with self._lock:
-            self._subscribers.append(q)
-        return q
+            self._subscribers.append(sub)
+        return sub
 
-    def unsubscribe(self, q: queue.Queue[Dict[str, Any]]) -> None:
+    def unsubscribe(self, sub: Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]) -> None:
         with self._lock:
-            if q in self._subscribers:
-                self._subscribers.remove(q)
+            if sub in self._subscribers:
+                self._subscribers.remove(sub)
 
 
 class ProjectCreateRequest(BaseModel):
@@ -205,9 +215,16 @@ class ExportRequest(BaseModel):
     pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
 
 
-def _call_worker_json(url: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 600.0) -> Dict[str, Any]:
+def _call_worker_json(
+    url: str,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 600.0,
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers: Dict[str, str] = {"Content-Type": "application/json"} if data is not None else {}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
     req = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
     try:
         with urlopen(req, timeout=timeout) as resp:
@@ -226,9 +243,12 @@ def _call_worker_json(url: str, payload: Optional[Dict[str, Any]] = None, timeou
 def create_app(
     data_dir: Optional[Path] = None,
     gpu_worker_url: Optional[str] = None,
+    gpu_worker_token: Optional[str] = None,
 ) -> FastAPI:
     resolved_dir = Path(data_dir or os.environ.get("ASSETLOOM_DATA_DIR", ".local-reference/phase1-data"))
     worker_url = (gpu_worker_url or os.environ.get("ASSETLOOM_GPU_WORKER_URL", "http://127.0.0.1:18770")).rstrip("/")
+    raw_tok = gpu_worker_token if gpu_worker_token is not None else os.environ.get("ASSETLOOM_WORKER_TOKEN")
+    worker_token: Optional[str] = raw_tok.strip() if raw_tok and raw_tok.strip() else None
 
     store = AssetLoomStore(resolved_dir)
     store.mark_interrupted_jobs_failed()
@@ -269,6 +289,12 @@ def create_app(
         return await call_next(request)
 
     def _run_job_background(job_id: str, project: Dict[str, Any], req: JobCreateRequest) -> None:
+        try:
+            current_job = store.get_job(job_id)
+            if current_job["status"] == "cancelled":
+                return
+        except KeyError:
+            return
         running = store.update_job(job_id, status="running")
         broker.publish("job_updated", running)
         try:
@@ -290,6 +316,7 @@ def create_app(
                         "height": req.height,
                         "steps": req.steps,
                     },
+                    auth_token=worker_token,
                 )
                 png_bytes = base64.b64decode(res["image_b64"])
                 asset = store.create_asset_version(
@@ -342,6 +369,7 @@ def create_app(
                         "ip_adapter_weight": req.ip_adapter_weight,
                         "ip_adapter_scale": req.ip_adapter_scale,
                     },
+                    auth_token=worker_token,
                 )
                 pose_png = base64.b64decode(res["image_b64"])
                 asset = store.create_asset_version(
@@ -394,6 +422,7 @@ def create_app(
                         "model_id": req.model_id,
                         "steps": req.steps,
                     },
+                    auth_token=worker_token,
                 )
                 edited_png = base64.b64decode(res["image_b64"])
                 if not verify_outside_mask_preserved(
@@ -427,7 +456,11 @@ def create_app(
         hw = get_hw(refresh=False)
         worker_status: Dict[str, Any]
         try:
-            worker_status = {"reachable": True, "url": worker_url, "detail": _call_worker_json(f"{worker_url}/health", timeout=2.0)}
+            worker_status = {
+                "reachable": True,
+                "url": worker_url,
+                "detail": _call_worker_json(f"{worker_url}/health", timeout=2.0, auth_token=worker_token),
+            }
         except RuntimeError as exc:
             worker_status = {"reachable": False, "url": worker_url, "error": str(exc)}
         return {
@@ -450,6 +483,7 @@ def create_app(
             worker_rep = _call_worker_json(
                 f"{worker_url}/recommend?style={resolved_style}",
                 timeout=2.5,
+                auth_token=worker_token,
             )
             worker_rep["source"] = "gpu_worker"
             worker_rep["worker_url"] = worker_url
@@ -531,6 +565,17 @@ def create_app(
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.delete("/api/assets/{asset_id}")
+    def delete_draft_asset(asset_id: str) -> Dict[str, Any]:
+        try:
+            deleted = store.delete_draft_asset(asset_id)
+            broker.publish("asset_deleted", deleted)
+            return deleted
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.get("/api/assets/{asset_id}/blob")
     def get_asset_blob(asset_id: str) -> Response:
         try:
@@ -592,7 +637,8 @@ def create_app(
             rec = store.get_export(export_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        path = Path(rec["png_path"] if kind == "png" else rec["manifest_path"])
+        raw_path = rec["png_path"] if kind == "png" else rec["manifest_path"]
+        path = store.resolve_export_path(str(raw_path))
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Export file missing")
         media = "image/png" if kind == "png" else "application/json; charset=utf-8"
@@ -991,27 +1037,33 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> Dict[str, Any]:
+        try:
+            cancelled = store.cancel_job(job_id)
+            broker.publish("job_updated", cancelled)
+            return cancelled
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.get("/api/events")
     async def sse_events(request: FastAPIRequest) -> StreamingResponse:
         sub = broker.subscribe()
+        _, async_queue = sub
 
         async def event_stream():
-            idle_ticks = 0
             try:
                 yield "event: connected\ndata: {\"status\": \"ok\"}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
-                        msg = sub.get_nowait()
-                        idle_ticks = 0
+                        msg = await asyncio.wait_for(async_queue.get(), timeout=15.0)
                         yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
-                    except queue.Empty:
-                        idle_ticks += 1
-                        if idle_ticks >= 100:  # ~15s keep-alive heartbeat
-                            idle_ticks = 0
-                            yield ": keep-alive\n\n"
-                        await asyncio.sleep(0.15)
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"
             finally:
                 broker.unsubscribe(sub)
 
@@ -1021,17 +1073,26 @@ def create_app(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="AssetLoom Phase 1 FastAPI Backend")
+    parser = argparse.ArgumentParser(description="AssetLoom Studio FastAPI Backend")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18780)
     parser.add_argument("--data-dir", type=Path, default=Path(".local-reference/phase1-data"))
     parser.add_argument("--gpu-worker-url", default="http://127.0.0.1:18770")
+    parser.add_argument(
+        "--gpu-worker-token",
+        default=os.environ.get("ASSETLOOM_WORKER_TOKEN"),
+        help="Optional shared Bearer token for authenticating with GPU Worker.",
+    )
     args = parser.parse_args(argv)
     if args.host not in LOOPBACK_HOSTNAMES:
         raise SystemExit(f"Refusing to bind non-loopback host: {args.host!r}")
     import uvicorn
 
-    app = create_app(data_dir=args.data_dir, gpu_worker_url=args.gpu_worker_url)
+    app = create_app(
+        data_dir=args.data_dir,
+        gpu_worker_url=args.gpu_worker_url,
+        gpu_worker_token=args.gpu_worker_token,
+    )
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 

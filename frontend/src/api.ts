@@ -39,7 +39,7 @@ export interface JobRecord {
   project_id: string;
   character_id?: string | null;
   job_type: "concept" | "inpaint" | "pose";
-  status: "queued" | "running" | "succeeded" | "failed";
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   result_asset_id: string | null;
   error_message: string | null;
   created_at: string;
@@ -193,11 +193,18 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(characterId ? { character_id: characterId } : {}),
     }).then((r) => handleJson<AssetVersion>(r)),
-  exportAsset: (assetId: string) =>
+  deleteDraftAsset: (assetId: string) =>
+    fetch(`/api/assets/${encodeURIComponent(assetId)}`, { method: "DELETE" }).then((r) =>
+      handleJson<{ deleted_asset_id: string; project_id: string }>(r)
+    ),
+  exportAsset: (
+    assetId: string,
+    pivot: { pivot_x: number; pivot_y: number } = { pivot_x: 0.5, pivot_y: 0.9375 }
+  ) =>
     fetch(`/api/assets/${encodeURIComponent(assetId)}/export`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pivot_x: 0.5, pivot_y: 0.9375 }),
+      body: JSON.stringify(pivot),
     }).then((r) => handleJson<{ export_id: string; png_sha256: string; manifest: Record<string, unknown> }>(r)),
   createJob: (projectId: string, payload: Record<string, unknown>) =>
     fetch(`/api/projects/${encodeURIComponent(projectId)}/jobs`, {
@@ -205,6 +212,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<JobRecord>(r)),
+  cancelJob: (jobId: string) =>
+    fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }).then((r) =>
+      handleJson<JobRecord>(r)
+    ),
   listJobs: (projectId: string) =>
     fetch(`/api/jobs?project_id=${encodeURIComponent(projectId)}`).then((r) =>
       handleJson<{ jobs: JobRecord[] }>(r)

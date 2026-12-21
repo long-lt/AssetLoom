@@ -127,7 +127,6 @@ class AssetLoomStore:
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             with conn:
@@ -137,6 +136,7 @@ class AssetLoomStore:
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS projects (
@@ -531,6 +531,49 @@ class AssetLoomStore:
             )
         return self.get_asset(new_id)
 
+    def delete_draft_asset(self, asset_id: str) -> Dict[str, Any]:
+        """Delete a draft AssetVersion while strictly protecting approved assets and lineage."""
+        asset = self.get_asset(asset_id)
+        if asset["status"] != "draft":
+            raise ValueError(
+                f"Refusing to delete immutable {asset['status']} asset {asset_id}"
+            )
+        with self._lock, self._connect() as conn:
+            child = conn.execute(
+                """
+                SELECT asset_id FROM asset_versions
+                WHERE parent_version_id = ? OR reference_frame_id = ?
+                LIMIT 1
+                """,
+                (asset_id, asset_id),
+            ).fetchone()
+            if child is not None:
+                raise ValueError(
+                    f"Cannot delete draft {asset_id}: referenced by derived asset {child['asset_id']}"
+                )
+            exp_ref = conn.execute(
+                "SELECT export_id FROM exports WHERE asset_id = ? LIMIT 1",
+                (asset_id,),
+            ).fetchone()
+            if exp_ref is not None:
+                raise ValueError(
+                    f"Cannot delete draft {asset_id}: referenced by export {exp_ref['export_id']}"
+                )
+            conn.execute("DELETE FROM asset_versions WHERE asset_id = ?", (asset_id,))
+            remaining = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM asset_versions WHERE file_hash = ?",
+                (asset["file_hash"],),
+            ).fetchone()
+            should_prune_blob = int(remaining["cnt"]) == 0
+        if should_prune_blob:
+            blob_path = self._blob_path(asset["file_hash"])
+            if blob_path.is_file():
+                try:
+                    blob_path.unlink()
+                except OSError:
+                    pass
+        return {"deleted_asset_id": asset_id, "project_id": asset["project_id"]}
+
     # --- Jobs ---
 
     def _row_to_job(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -616,6 +659,32 @@ class AssetLoomStore:
             )
             return int(cur.rowcount)
 
+    def cancel_job(self, job_id: str) -> Dict[str, Any]:
+        """Cancel a queued job before GPU execution begins."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown job_id: {job_id}")
+            cur_status = row["status"]
+            if cur_status == "cancelled":
+                return self._row_to_job(row)
+            if cur_status != "queued":
+                raise ValueError(
+                    f"Cannot cancel job {job_id} in status {cur_status!r} (only 'queued' jobs can be cancelled)"
+                )
+            now = utc_now()
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled',
+                    error_message = 'Cancelled by user while queued',
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (now, job_id),
+            )
+        return self.get_job(job_id)
+
     # --- Exports ---
 
     def export_approved_asset(
@@ -685,6 +754,8 @@ class AssetLoomStore:
         with manifest_path.open("xb") as f:
             f.write(manifest_bytes)
 
+        rel_png = png_path.relative_to(self.data_dir).as_posix()
+        rel_manifest = manifest_path.relative_to(self.data_dir).as_posix()
         now = utc_now()
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -698,8 +769,8 @@ class AssetLoomStore:
                     export_id,
                     asset["project_id"],
                     asset["asset_id"],
-                    str(png_path),
-                    str(manifest_path),
+                    rel_png,
+                    rel_manifest,
                     png_sha,
                     manifest_sha,
                     now,
@@ -715,6 +786,19 @@ class AssetLoomStore:
             manifest_sha256=manifest_sha,
             manifest=manifest,
         )
+
+    def resolve_export_path(self, stored_path: str) -> Path:
+        """Resolve a stored relative (or legacy absolute) export file path portably."""
+        candidate = Path(stored_path)
+        if not candidate.is_absolute():
+            resolved = self.data_dir / candidate
+            if resolved.is_file():
+                return resolved
+        elif candidate.is_file():
+            return candidate
+        # Relocated data_dir fallback for legacy absolute paths: exports/<export_id>/<filename>
+        fallback = self.exports_dir / candidate.parent.name / candidate.name
+        return fallback
 
     def get_export(self, export_id: str) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:

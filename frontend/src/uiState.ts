@@ -17,6 +17,17 @@ export function isCurrentRefresh(
   return requestId === latestRequestId && requestProjectId === activeProjectId;
 }
 
+export function shouldHandleProjectEvent(
+  activeProjectId: string,
+  eventPayload: { project_id?: string | null } | null | undefined,
+): boolean {
+  if (!activeProjectId) return false;
+  if (eventPayload?.project_id && eventPayload.project_id !== activeProjectId) {
+    return false;
+  }
+  return true;
+}
+
 export function reconcileComparisonSelection(
   assets: ComparisonAssetRef[],
   selectedAssetId: string | null,

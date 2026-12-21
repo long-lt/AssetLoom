@@ -1,7 +1,7 @@
 """Independent Hardware-Aware HTTP GPU Worker for AssetLoom (SPEC_V3 D1).
 
 Replaces hardcoded single-GPU scripts with a standalone HTTP service that:
-- Probes real host hardware via prototype.hardware_advisor.
+- Probes real host hardware via backend.hardware_advisor.
 - Automatically selects safe model, precision, resolution, and memory flags.
 - Exposes /health, /recommend, /generate/concept, and /generate/inpaint.
 - Strictly follows Zero Mock Data Policy: if torch/diffusers or required GPU
@@ -15,6 +15,7 @@ import base64
 from dataclasses import asdict
 import gc
 import hashlib
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -43,7 +44,7 @@ from backend.image_ops import (  # noqa: E402
     infill_masked_region,
     render_openpose_skeleton,
 )
-from prototype.hardware_advisor import (  # noqa: E402
+from backend.hardware_advisor import (  # noqa: E402
     HardwareProfile,
     SUPPORTED_STYLES,
     probe_hardware,
@@ -52,6 +53,71 @@ from prototype.hardware_advisor import (  # noqa: E402
 
 DEFAULT_WORKER_PORT = 18770
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+
+ACTION_POSE_DESCRIPTORS: Dict[str, Tuple[str, str]] = {
+    "idle": (
+        "balanced alert combat-ready idle stance, subtle asymmetric weight shift, weapon or prop held naturally at side",
+        "running, jumping, lying on ground, knocked down, lunging swing",
+    ),
+    "attack": (
+        "dynamic mid-swing attack action pose, lunging forward with weapon striking, asymmetric bent legs and leaning torso",
+        "standing still, static neutral pose, symmetrical standing stance",
+    ),
+    "slash": (
+        "dynamic mid-swing slash action pose, lunging forward with weapon striking, asymmetric bent legs and leaning torso",
+        "standing still, static neutral pose, symmetrical standing stance",
+    ),
+    "skill": (
+        "dramatic signature skill activation pose, channeling power with raised arm or weapon held high, commanding stance",
+        "standing still, passive neutral pose, slouched, knocked down",
+    ),
+    "cast": (
+        "dramatic spellcasting skill pose, channeling energy with raised hands, commanding stance",
+        "standing still, passive neutral pose, slouched, knocked down",
+    ),
+    "hit": (
+        "recoiling backward hit reaction pose, defensive stagger from impact, leaning back with bent knees",
+        "standing still, calm neutral stance, attacking forward",
+    ),
+    "hurt": (
+        "recoiling backward hurt reaction pose, defensive stagger from impact, leaning back with bent knees",
+        "standing still, calm neutral stance, attacking forward",
+    ),
+    "stagger": (
+        "off-balance stagger reaction pose, leaning backward with defensive arms",
+        "standing still, calm neutral stance, attacking forward",
+    ),
+    "victory": (
+        "triumphant victory celebration pose, upright proud heroic posture, raising weapon or hand in salute",
+        "defeated, lying on ground, recoiling, slouched",
+    ),
+    "death": (
+        "defeated collapse pose, dropping to knees and slumping downward, fallen exhausted posture",
+        "standing tall, upright idle stance, jumping, attacking forward",
+    ),
+}
+
+
+def build_action_pose_prompt(
+    action: str,
+    prompt: str,
+    negative_prompt: str = "",
+) -> Tuple[str, str]:
+    """Build action-accurate positive and negative prompts without hardcoding sword lunges onto non-attack poses."""
+    act = action.lower().strip()
+    pos_desc, neg_desc = ACTION_POSE_DESCRIPTORS.get(
+        act,
+        (
+            f"dynamic {action} action pose in motion, expressive readable 2D game silhouette",
+            "static T-pose, frozen symmetrical stance",
+        ),
+    )
+    pos = (
+        f"{pos_desc}, wide empty pure white margin around entire full-body figure, "
+        f"{prompt}, keep exact same character identity, colors and outfit"
+    )
+    neg = f"{neg_desc}, {negative_prompt}".strip(", ")
+    return pos, neg
 
 
 def check_ai_runtime() -> Dict[str, Any]:
@@ -465,8 +531,9 @@ class DiffusersEngine:
 
             pose_conditioning = "img2img_only"
             identity_adapter = "img2img_only"
+            pose_pos, pose_neg = build_action_pose_prompt(action, prompt, negative_prompt)
             pose_kwargs: Dict[str, Any] = {
-                "prompt": f"{prompt}, action pose: {action}, keep exact character identity and outfit",
+                "prompt": pose_pos,
                 "image": init_img,
                 "strength": float(strength),
                 "num_inference_steps": plan["steps"],
@@ -490,8 +557,8 @@ class DiffusersEngine:
                     pipe.set_ip_adapter_scale(float(ip_adapter_scale))
                 pose_kwargs["ip_adapter_image"] = master
                 identity_adapter = f"ip_adapter:{resolved_ipa_repo}@{ip_adapter_scale}"
-            if not is_flux_model(plan["model_id"]) and negative_prompt:
-                pose_kwargs["negative_prompt"] = negative_prompt
+            if not is_flux_model(plan["model_id"]) and pose_neg:
+                pose_kwargs["negative_prompt"] = pose_neg
             t0 = time.perf_counter()
             with torch.inference_mode():
                 img = pipe(**pose_kwargs).images[0].convert("RGBA")
@@ -505,6 +572,7 @@ class DiffusersEngine:
                 "precision": plan["precision"],
                 "device": self.hw.gpu_name or self.hw.cpu_name,
                 "action": action,
+                "pose_prompt_used": pose_prompt,
                 "used_reference_frame": reference_frame_png is not None,
                 "pose_conditioning": pose_conditioning,
                 "identity_adapter": identity_adapter,
@@ -939,12 +1007,16 @@ class ComfyUILocalEngine:
 
         fg = cut_im.crop(bbox)
         act = action.lower().strip()
-        if act in {"hit", "hurt", "stagger", "death"}:
-            angle, shift_x_frac, shift_y_frac = 14.0, -0.04, 0.02
-        elif act in {"jump", "victory", "cast"}:
-            angle, shift_x_frac, shift_y_frac = -8.0, 0.02, -0.05
+        if act == "idle":
+            angle, shift_x_frac, shift_y_frac = -2.0, 0.01, 0.0
+        elif act == "death":
+            angle, shift_x_frac, shift_y_frac = 22.0, -0.05, 0.05
+        elif act in {"hit", "hurt", "stagger"}:
+            angle, shift_x_frac, shift_y_frac = 13.0, -0.04, 0.02
+        elif act in {"jump", "victory", "cast", "skill"}:
+            angle, shift_x_frac, shift_y_frac = -7.0, 0.02, -0.03
         else:
-            # attack / slash / skill: forward lunge tilt
+            # attack / slash / custom dynamic motion: forward lunge tilt
             angle, shift_x_frac, shift_y_frac = -14.0, 0.04, 0.01
 
         tilted = fg.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
@@ -1009,14 +1081,7 @@ class ComfyUILocalEngine:
             init_img.save(init_buf, format="PNG")
             uploaded = self._upload_image(init_buf.getvalue(), f"pose_master_{seed}.png")
             plan = self.resolve_plan(style, model_id=ckpt, width=init_img.width, height=init_img.height, steps=steps)
-            pose_prompt = (
-                f"dynamic {action} action pose in mid-motion, lunging forward with raised weapon swing, "
-                f"asymmetric bent legs and leaning torso, wide empty pure white margin around entire figure, "
-                f"{prompt}, keep exact same character identity, colors and outfit"
-            )
-            pose_negative = (
-                f"standing still, static neutral pose, symmetrical standing stance, {negative_prompt}".strip(", ")
-            )
+            pose_prompt, pose_negative = build_action_pose_prompt(action, prompt, negative_prompt)
             workflow: Dict[str, Any] = {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_prompt, "clip": ["1", 1]}},
@@ -1110,6 +1175,7 @@ class ComfyUILocalEngine:
                 "precision": plan["precision"],
                 "device": self.hw.gpu_name or self.hw.cpu_name,
                 "action": action,
+                "pose_prompt_used": pose_prompt,
                 "used_reference_frame": reference_frame_png is not None,
                 "pose_conditioning": pose_conditioning,
                 "identity_adapter": identity_adapter,
@@ -1134,8 +1200,11 @@ class GPUWorkerHTTPServer(ThreadingHTTPServer):
         hw: Optional[HardwareProfile] = None,
         comfyui_url: Optional[str] = None,
         local_checkpoint: Optional[str] = None,
+        auth_token: Optional[str] = None,
     ) -> None:
         self.hw = hw or probe_hardware()
+        raw_tok = auth_token if auth_token is not None else os.environ.get("ASSETLOOM_WORKER_TOKEN")
+        self.auth_token: Optional[str] = raw_tok.strip() if raw_tok and raw_tok.strip() else None
         resolved_comfy = comfyui_url or os.environ.get("ASSETLOOM_COMFYUI_URL")
         resolved_ckpt = local_checkpoint or os.environ.get("ASSETLOOM_LOCAL_CHECKPOINT")
         if resolved_comfy:
@@ -1154,6 +1223,21 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         return
+
+    def _check_auth(self) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            return True
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Bearer "):
+            provided = header[len("Bearer ") :].strip()
+            if hmac.compare_digest(provided, expected):
+                return True
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {"error": "Unauthorized: valid Bearer token required"},
+        )
+        return False
 
     def _send_json(self, status: HTTPStatus, payload: Dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1174,6 +1258,8 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
+        if not self._check_auth():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             rt = (
@@ -1204,6 +1290,8 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
+        if not self._check_auth():
+            return
         parsed = urlparse(self.path)
         try:
             body = self._read_json()
@@ -1316,6 +1404,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Explicitly allow binding a non-loopback address (for trusted LAN GPU workers).",
     )
+    parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("ASSETLOOM_WORKER_TOKEN"),
+        help="Optional shared Bearer token required on all HTTP requests (recommended with --allow-remote).",
+    )
     args = parser.parse_args(argv)
     if args.host not in LOOPBACK_HOSTNAMES and not args.allow_remote:
         raise SystemExit(
@@ -1325,6 +1418,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         (args.host, args.port),
         comfyui_url=args.comfyui_url,
         local_checkpoint=args.local_checkpoint,
+        auth_token=args.auth_token,
     )
     print(
         f"AssetLoom GPU Worker listening on http://{args.host}:{args.port} "

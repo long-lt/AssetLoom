@@ -321,6 +321,68 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             )
             self.assertEqual(cross_cb.status_code, 400)
 
+            # Draft deletion lifecycle: standalone draft deletes cleanly; approved or parent draft refuses (409)
+            standalone_draft = client.post(
+                "/api/projects/svhk_e2e/assets/import",
+                json={"kind": "concept", "character_id": "VN-029", "image_b64": b64, "prompt_raw": "throwaway"},
+            ).json()
+            del_ok = client.delete(f"/api/assets/{standalone_draft['asset_id']}")
+            self.assertEqual(del_ok.status_code, 200)
+            self.assertEqual(client.get(f"/api/assets/{standalone_draft['asset_id']}/blob").status_code, 404)
+
+            # Approved asset must never be deleted
+            self.assertEqual(client.delete(f"/api/assets/{m_c1_r1['asset_id']}").status_code, 409)
+            # Draft referenced by approved child must not be deleted
+            self.assertEqual(client.delete(f"/api/assets/{imp_c1['asset_id']}").status_code, 409)
+
+            # Queued job cancellation lifecycle via store + API
+            store = app.state.store
+            q_job = store.create_job("svhk_e2e", "concept", {"prompt": "queued hero"}, character_id="VN-029")
+            cancel_res = client.post(f"/api/jobs/{q_job['job_id']}/cancel")
+            self.assertEqual(cancel_res.status_code, 200)
+            self.assertEqual(cancel_res.json()["status"], "cancelled")
+
+            done_job = store.create_job("svhk_e2e", "concept", {"prompt": "done hero"})
+            store.update_job(done_job["job_id"], status="succeeded")
+            self.assertEqual(client.post(f"/api/jobs/{done_job['job_id']}/cancel").status_code, 409)
+
+            # Portable export path resolution: relative DB storage + relocated legacy absolute path fallback
+            exp_rec = store.get_export(exp_id)
+            self.assertFalse(Path(exp_rec["png_path"]).is_absolute())
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE exports SET png_path = ? WHERE export_id = ?",
+                    (f"/relocated/old/root/exports/{exp_id}/{Path(exp_rec['png_path']).name}", exp_id),
+                )
+            relocated_dl = client.get(f"/api/exports/{exp_id}/png")
+            self.assertEqual(relocated_dl.status_code, 200)
+
+    def test_vectorized_cutout_1024_preserves_interior_color_and_runs_fast(self) -> None:
+        import time
+        from backend.image_ops import cutout_solid_background
+
+        # 1024x1024 white background, dark character torso, and enclosed white chest emblem inside torso
+        im = Image.new("RGBA", (1024, 1024), (255, 255, 255, 255))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((300, 180, 724, 880), fill=(40, 75, 130, 255))
+        draw.rectangle((450, 350, 574, 470), fill=(255, 255, 255, 255))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+
+        t0 = time.perf_counter()
+        cut_bytes = cutout_solid_background(buf.getvalue(), tolerance=42.0, despill_green=True)
+        elapsed = time.perf_counter() - t0
+
+        cut_im = Image.open(io.BytesIO(cut_bytes)).convert("RGBA")
+        # Exterior white background -> transparent
+        self.assertEqual(cut_im.getpixel((10, 10))[3], 0)
+        # Torso -> opaque
+        self.assertEqual(cut_im.getpixel((320, 220))[3], 255)
+        # Interior enclosed white emblem -> preserved opaque!
+        self.assertEqual(cut_im.getpixel((512, 400)), (255, 255, 255, 255))
+        # Vectorized coarse-to-fine flood-fill + PNG encode on 1024x1024 should finish well under 1.5s
+        self.assertLess(elapsed, 1.5)
+
     def test_anchor_aligned_iou_recolor_and_gpu_worker_flux_helpers(self) -> None:
         from backend.storage import AssetLoomStore
         from prototype.hardware_advisor import HardwareProfile

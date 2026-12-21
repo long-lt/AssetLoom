@@ -5,14 +5,20 @@ import {
   CharacterBible,
   ExportRecord,
   ProductionPlan,
+  ProjectProfile,
   QAReport,
   StudioPackageRecord,
 } from "../api";
 import type { MaskSelection } from "./MaskCanvas";
 
+const DEFAULT_ACTIONS = ["idle", "attack", "skill", "hit", "victory", "death"];
+
 interface Props {
   projectId: string;
+  activeProject: ProjectProfile | null;
   activeCharacterId: string;
+  pivotX: number;
+  pivotY: number;
   selectedAsset: AssetVersion | null;
   assets: AssetVersion[];
   exportsList: ExportRecord[];
@@ -28,7 +34,10 @@ interface Props {
 
 export function PhaseToolsPanel({
   projectId,
+  activeProject,
   activeCharacterId,
+  pivotX,
+  pivotY,
   selectedAsset,
   assets,
   exportsList,
@@ -72,6 +81,15 @@ export function PhaseToolsPanel({
   }, [projectId]);
 
   const approvedAssets = assets.filter((a) => a.status === "approved");
+  const projectActions =
+    activeProject && activeProject.actions.length > 0 ? activeProject.actions : DEFAULT_ACTIONS;
+  const targetCellSize = activeProject?.cell_size ?? 320;
+
+  useEffect(() => {
+    if (!projectActions.includes(atlasClipName)) {
+      setAtlasClipName(projectActions[0]);
+    }
+  }, [projectActions, atlasClipName]);
 
   async function handleRunQa() {
     if (!selectedAsset) return;
@@ -83,6 +101,8 @@ export function PhaseToolsPanel({
       const rep = await api.runQa(selectedAsset.asset_id, {
         reference_asset_id: selectedAsset.parent_version_id || undefined,
         locked_palette: palette,
+        pivot_x: pivotX,
+        pivot_y: pivotY,
       });
       setQaReport(rep);
       onNotify(
@@ -136,7 +156,9 @@ export function PhaseToolsPanel({
         asset_id: selectedAsset.asset_id,
         character_id: selectedAsset.character_id || activeCharacterId.trim() || undefined,
         character_name: charName || selectedAsset.character_id || selectedAsset.asset_id,
-        cell_size: 320,
+        cell_size: targetCellSize,
+        pivot_x: pivotX,
+        pivot_y: pivotY,
         clip_asset_ids: hasCustomClips ? atlasClips : undefined,
       });
       onRefresh();
@@ -454,7 +476,7 @@ export function PhaseToolsPanel({
             onChange={(e) => setAtlasClipName(e.target.value)}
             className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
           >
-            {["idle", "attack", "skill", "hit", "victory", "death"].map((c) => (
+            {projectActions.map((c) => (
               <option key={c} value={c}>
                 clip: {c} ({(atlasClips[c] || []).length}f)
               </option>
@@ -489,7 +511,7 @@ export function PhaseToolsPanel({
             onClick={handlePackAtlas}
             className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           >
-            Đóng gói Animation Atlas (320px)
+            Đóng gói Animation Atlas ({targetCellSize}px)
           </button>
 
           <input

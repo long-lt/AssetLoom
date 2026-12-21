@@ -1,22 +1,12 @@
-import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
-import {
-  api,
-  AssetVersion,
-  CharacterBible,
-  ExportRecord,
-  HardwareReport,
-  HealthInfo,
-  JobRecord,
-  ModelRec,
-  ProductionPlan,
-  ProjectProfile,
-  StudioPackageRecord,
-} from "./api";
+import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+import { api, HardwareReport, HealthInfo, ModelRec } from "./api";
 import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
 import { PhaseToolsPanel } from "./components/PhaseToolsPanel";
 import { VersionCompare } from "./components/VersionCompare";
-import { isCurrentRefresh } from "./uiState";
+import { useStudioStore } from "./store";
+
+const DEFAULT_ACTIONS = ["idle", "attack", "skill", "hit", "victory", "death"];
 
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -24,19 +14,6 @@ export default function App() {
   const [hwStyle, setHwStyle] = useState("painterly");
   const [hwReport, setHwReport] = useState<HardwareReport | null>(null);
   const [selectedModelId, setSelectedModelId] = useState("");
-
-  const [projects, setProjects] = useState<ProjectProfile[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState("");
-  const [assets, setAssets] = useState<AssetVersion[]>([]);
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
-  const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
-  const [packagesList, setPackagesList] = useState<StudioPackageRecord[]>([]);
-  const [characters, setCharacters] = useState<CharacterBible[]>([]);
-  const [plan, setPlan] = useState<ProductionPlan | null>(null);
-  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
-  const [activeCharacterId, setActiveCharacterId] = useState<string>("VN-029");
-  const [filterByCharacter, setFilterByCharacter] = useState<boolean>(false);
-  const [assetFilter, setAssetFilter] = useState<"all" | "draft" | "approved">("all");
   const [poseAction, setPoseAction] = useState("attack");
 
   const [newProjId, setNewProjId] = useState("svhk_pilot");
@@ -55,46 +32,46 @@ export default function App() {
     maskBox: null,
     maskB64: null,
   });
-  const [notice, setNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
-  const activeProjectIdRef = useRef(activeProjectId);
-  const selectedAssetIdRef = useRef(selectedAssetId);
-  const refreshRequestIdRef = useRef(0);
-  activeProjectIdRef.current = activeProjectId;
-  selectedAssetIdRef.current = selectedAssetId;
 
+  const {
+    projects,
+    activeProjectId,
+    assets,
+    jobs,
+    exportsList,
+    packagesList,
+    characters,
+    plan,
+    selectedAssetId,
+    activeCharacterId,
+    filterByCharacter,
+    assetFilter,
+    pivotX,
+    pivotY,
+    notice,
+    setProjects,
+    setActiveProjectId,
+    setSelectedAssetId,
+    setActiveCharacterId,
+    setFilterByCharacter,
+    setAssetFilter,
+    setPivotX,
+    setPivotY,
+    setNotice,
+    refreshProjectData,
+    handleSseEvent,
+  } = useStudioStore();
+
+  const activeProject = projects.find((p) => p.project_id === activeProjectId) ?? null;
+  const projectActions =
+    activeProject && activeProject.actions.length > 0 ? activeProject.actions : DEFAULT_ACTIONS;
   const selectedAsset = assets.find((a) => a.asset_id === selectedAssetId) ?? null;
 
-  async function refreshProjectData(projectId: string) {
-    if (!projectId) return;
-    const refreshRequestId = ++refreshRequestIdRef.current;
-    const [aRes, jRes, eRes, pkgRes, cRes, pRes] = await Promise.all([
-      api.listAssets(projectId),
-      api.listJobs(projectId),
-      api.listExports(projectId),
-      api.listPackages(projectId),
-      api.listCharacters(projectId),
-      api.getPlan(projectId),
-    ]);
-    if (
-      !isCurrentRefresh(
-        refreshRequestId,
-        refreshRequestIdRef.current,
-        projectId,
-        activeProjectIdRef.current,
-      )
-    ) return;
-    setAssets(aRes.assets);
-    setJobs(jRes.jobs);
-    setExportsList(eRes.exports);
-    setPackagesList(pkgRes.packages);
-    setCharacters(cRes.characters);
-    setPlan(pRes);
-    const curSel = selectedAssetIdRef.current;
-    const stillExists = curSel ? aRes.assets.some((a) => a.asset_id === curSel) : false;
-    if (!stillExists) {
-      setSelectedAssetId(aRes.assets.length > 0 ? aRes.assets[aRes.assets.length - 1].asset_id : null);
+  useEffect(() => {
+    if (!projectActions.includes(poseAction)) {
+      setPoseAction(projectActions.includes("attack") ? "attack" : projectActions[0]);
     }
-  }
+  }, [projectActions, poseAction]);
 
   async function loadHardware(style: string, refresh = false) {
     try {
@@ -126,17 +103,20 @@ export default function App() {
     const es = new EventSource("/api/events");
     es.addEventListener("connected", () => setSseConnected(true));
     es.onerror = () => setSseConnected(false);
-    const reloadOnEvent = () => {
-      const cur = activeProjectIdRef.current;
-      if (cur) {
-        refreshProjectData(cur).catch(() => {});
-      }
-    };
-    es.addEventListener("job_updated", reloadOnEvent);
-    es.addEventListener("asset_created", reloadOnEvent);
-    es.addEventListener("asset_approved", reloadOnEvent);
-    es.addEventListener("asset_exported", reloadOnEvent);
-    es.addEventListener("package_created", reloadOnEvent);
+    const sseTypes = [
+      "job_updated",
+      "asset_created",
+      "asset_approved",
+      "asset_deleted",
+      "asset_exported",
+      "package_created",
+    ] as const;
+    for (const evt of sseTypes) {
+      es.addEventListener(evt, (e) => {
+        const msg = e as MessageEvent<string>;
+        useStudioStore.getState().handleSseEvent(evt, msg.data).catch(() => {});
+      });
+    }
     return () => {
       window.clearInterval(healthTimer);
       es.close();
@@ -144,7 +124,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setSelectedAssetId(null);
     if (activeProjectId) {
       refreshProjectData(activeProjectId).catch((err) =>
         setNotice({ kind: "error", text: (err as Error).message })
@@ -167,7 +146,7 @@ export default function App() {
         gpu_hour_budget: newGpuBudget,
         review_hour_budget: newReviewBudget,
       });
-      setProjects((prev) => [...prev, created]);
+      setProjects([...projects, created]);
       setActiveProjectId(created.project_id);
       setNotice({ kind: "info", text: `Đã tạo dự án ${created.project_id}.` });
     } catch (err) {
@@ -176,8 +155,12 @@ export default function App() {
   }
 
   async function handleImportPng(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file || !activeProjectId) return;
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file || !activeProjectId) {
+      inputEl.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
       try {
@@ -193,9 +176,14 @@ export default function App() {
         });
         await refreshProjectData(activeProjectId);
         setSelectedAssetId(created.asset_id);
-        setNotice({ kind: "info", text: `Đã nhập nháp ${created.asset_id} (SHA-256: ${created.file_hash.slice(0, 10)}...).` });
+        setNotice({
+          kind: "info",
+          text: `Đã nhập nháp ${created.asset_id} (SHA-256: ${created.file_hash.slice(0, 10)}...).`,
+        });
       } catch (err) {
         setNotice({ kind: "error", text: (err as Error).message });
+      } finally {
+        inputEl.value = "";
       }
     };
     reader.readAsDataURL(file);
@@ -271,25 +259,51 @@ export default function App() {
     }
   }
 
+  async function handleDeleteDraft(assetId: string) {
+    try {
+      await api.deleteDraftAsset(assetId);
+      await refreshProjectData(activeProjectId);
+      setNotice({ kind: "info", text: `Đã xóa bản nháp ${assetId}.` });
+    } catch (err) {
+      setNotice({ kind: "error", text: (err as Error).message });
+    }
+  }
+
+  async function handleCancelJob(jobId: string) {
+    try {
+      await api.cancelJob(jobId);
+      await refreshProjectData(activeProjectId);
+      setNotice({ kind: "info", text: `Đã hủy job ${jobId}.` });
+    } catch (err) {
+      setNotice({ kind: "error", text: (err as Error).message });
+    }
+  }
+
   async function handleExport(assetId: string) {
     try {
-      const exp = await api.exportAsset(assetId);
+      const exp = await api.exportAsset(assetId, { pivot_x: pivotX, pivot_y: pivotY });
       await refreshProjectData(activeProjectId);
       setNotice({
         kind: "info",
-        text: `Đã xuất ${exp.export_id} (PNG RGBA nhúng provenance + manifest, SHA-256: ${exp.png_sha256.slice(0, 12)}...).`,
+        text: `Đã xuất ${exp.export_id} (pivot=${pivotX},${pivotY} · SHA-256: ${exp.png_sha256.slice(0, 12)}...).`,
       });
     } catch (err) {
       setNotice({ kind: "error", text: (err as Error).message });
     }
   }
 
+  const visibleAssets = assets
+    .filter((a) => assetFilter === "all" || a.status === assetFilter)
+    .filter((a) => !filterByCharacter || !activeCharacterId.trim() || a.character_id === activeCharacterId.trim());
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/80 px-6 py-3">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-base font-bold tracking-tight">AssetLoom — Phase 1 MVP Studio</h1>
+            <h1 className="text-base font-bold tracking-tight">
+              AssetLoom — 2D Game Asset Production Studio
+            </h1>
             <p className="text-xs text-slate-400">
               SQLite WAL · SHA-256 Blob Store · Konva Mask Canvas · Hardware-Aware GPU Worker
             </p>
@@ -342,22 +356,50 @@ export default function App() {
 
         <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-300">
-                Production Profile đang làm việc
-              </label>
-              <select
-                value={activeProjectId}
-                onChange={(e) => setActiveProjectId(e.target.value)}
-                className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs"
-              >
-                {projects.length === 0 && <option value="">— Chưa có dự án —</option>}
-                {projects.map((p) => (
-                  <option key={p.project_id} value={p.project_id}>
-                    {p.project_id} — {p.name} ({p.target_engine}, {p.cell_size}px)
-                  </option>
-                ))}
-              </select>
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300">
+                  Production Profile đang làm việc
+                </label>
+                <select
+                  value={activeProjectId}
+                  onChange={(e) => setActiveProjectId(e.target.value)}
+                  className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs"
+                >
+                  {projects.length === 0 && <option value="">— Chưa có dự án —</option>}
+                  {projects.map((p) => (
+                    <option key={p.project_id} value={p.project_id}>
+                      {p.project_id} — {p.name} ({p.target_engine}, {p.cell_size}px, {p.fps}fps)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-end gap-2 text-xs">
+                <div>
+                  <label className="block text-slate-400">Pivot X</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={pivotX}
+                    onChange={(e) => setPivotX(Number(e.target.value))}
+                    className="mt-1 w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400">Pivot Y</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.0025}
+                    value={pivotY}
+                    onChange={(e) => setPivotY(Number(e.target.value))}
+                    className="mt-1 w-24 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
             </div>
 
             <form onSubmit={handleCreateProject} className="flex flex-wrap items-end gap-2 text-xs">
@@ -533,12 +575,11 @@ export default function App() {
                     onChange={(e) => setPoseAction(e.target.value)}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
                   >
-                    <option value="idle">idle</option>
-                    <option value="attack">attack</option>
-                    <option value="skill">skill</option>
-                    <option value="hit">hit</option>
-                    <option value="victory">victory</option>
-                    <option value="death">death</option>
+                    {projectActions.map((act) => (
+                      <option key={act} value={act}>
+                        {act}
+                      </option>
+                    ))}
                   </select>
                   <button
                     type="button"
@@ -561,7 +602,7 @@ export default function App() {
                   {activeCharacterId.trim() && (
                     <button
                       type="button"
-                      onClick={() => setFilterByCharacter((v) => !v)}
+                      onClick={() => setFilterByCharacter(!filterByCharacter)}
                       className={`rounded px-2 py-0.5 font-mono font-medium ${
                         filterByCharacter
                           ? "bg-emerald-600 text-white"
@@ -594,16 +635,10 @@ export default function App() {
                 </div>
               </div>
               <div className="mt-2 max-h-56 space-y-2 overflow-y-auto text-xs">
-                {assets
-                  .filter((a) => assetFilter === "all" || a.status === assetFilter)
-                  .filter((a) => !filterByCharacter || !activeCharacterId.trim() || a.character_id === activeCharacterId.trim())
-                  .length === 0 && (
+                {visibleAssets.length === 0 && (
                   <p className="text-slate-500">Không có asset nào trong mục này.</p>
                 )}
-                {assets
-                  .filter((a) => assetFilter === "all" || a.status === assetFilter)
-                  .filter((a) => !filterByCharacter || !activeCharacterId.trim() || a.character_id === activeCharacterId.trim())
-                  .map((a) => (
+                {visibleAssets.map((a) => (
                   <div
                     key={a.asset_id}
                     onClick={() => setSelectedAssetId(a.asset_id)}
@@ -636,16 +671,28 @@ export default function App() {
                     </div>
                     <div className="flex gap-1.5">
                       {a.status === "draft" && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleApprove(a.asset_id);
-                          }}
-                          className="rounded bg-emerald-600 px-2 py-1 text-[11px] text-white hover:bg-emerald-500"
-                        >
-                          Khóa Master
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleApprove(a.asset_id);
+                            }}
+                            className="rounded bg-emerald-600 px-2 py-1 text-[11px] text-white hover:bg-emerald-500"
+                          >
+                            Khóa Master
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteDraft(a.asset_id);
+                            }}
+                            className="rounded border border-rose-500/40 bg-rose-950/50 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-900/60"
+                          >
+                            Xóa nháp
+                          </button>
+                        </>
                       )}
                       {a.status === "approved" && (
                         <button
@@ -676,21 +723,35 @@ export default function App() {
                     key={j.job_id}
                     className="rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-slate-200">
                         {j.job_id} ({j.job_type})
+                        {j.character_id ? ` · ${j.character_id}` : ""}
                       </span>
-                      <span
-                        className={`font-semibold uppercase ${
-                          j.status === "succeeded"
-                            ? "text-emerald-400"
-                            : j.status === "failed"
-                            ? "text-rose-400"
-                            : "text-sky-400"
-                        }`}
-                      >
-                        {j.status}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {j.status === "queued" && (
+                          <button
+                            type="button"
+                            onClick={() => handleCancelJob(j.job_id)}
+                            className="rounded border border-amber-500/40 bg-amber-950/50 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-900/60"
+                          >
+                            Hủy
+                          </button>
+                        )}
+                        <span
+                          className={`font-semibold uppercase ${
+                            j.status === "succeeded"
+                              ? "text-emerald-400"
+                              : j.status === "failed"
+                              ? "text-rose-400"
+                              : j.status === "cancelled"
+                              ? "text-amber-400"
+                              : "text-sky-400"
+                          }`}
+                        >
+                          {j.status}
+                        </span>
+                      </div>
                     </div>
                     {j.error_message && (
                       <div className="mt-1 text-[11px] text-rose-300">{j.error_message}</div>
@@ -706,7 +767,10 @@ export default function App() {
 
         <PhaseToolsPanel
           projectId={activeProjectId}
+          activeProject={activeProject}
           activeCharacterId={activeCharacterId}
+          pivotX={pivotX}
+          pivotY={pivotY}
           selectedAsset={selectedAsset}
           assets={assets}
           exportsList={exportsList}

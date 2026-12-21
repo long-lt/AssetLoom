@@ -4,7 +4,7 @@
 
 ## Điểm nổi bật theo từng Phase
 
-- **Hardware-Aware Model Advisor (`prototype/hardware_advisor.py`)**:
+- **Hardware-Aware Model Advisor (`backend/hardware_advisor.py`)**:
   - Tự động đọc cấu hình phần cứng thật của máy (OS, CPU, RAM, ổ trống, GPU NVIDIA CUDA / AMD ROCm / Apple Silicon MPS / CPU).
   - Gợi ý model sinh ảnh phù hợp theo cấu hình máy + phong cách game (`cel_shading`, `painterly`, `chibi`, `pixel_art`), kèm độ phân giải an toàn, `precision`, `steps`, cờ tiết kiệm VRAM (`enable_model_cpu_offload`, `enable_vae_tiling`, `enable_attention_slicing`) và ghi chú **license thương mại**.
 - **Phase 0 — Offline Mock CLI & Web Pilot (`prototype/`)**:
@@ -67,7 +67,8 @@ cd frontend && npm install && npm run dev
 ### 2. Quét cấu hình PC & gợi ý model qua CLI
 
 ```bash
-python3 -m prototype.hardware_advisor --style painterly
+python -m backend.hardware_advisor --style painterly
+# (tương thích ngược: python -m prototype.hardware_advisor --style painterly)
 # Các phong cách hỗ trợ: cel_shading | painterly | chibi | pixel_art
 ```
 

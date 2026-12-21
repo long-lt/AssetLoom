@@ -25,7 +25,7 @@ from workers.benchmark_d4_pilot import (
     run_d4_benchmark,
     verify_existing_d4_benchmark,
 )
-from workers.gpu_worker import GPUWorkerHTTPServer
+from workers.gpu_worker import GPUWorkerHTTPServer, build_action_pose_prompt
 
 
 def _make_png(size=(64, 64), color=(50, 120, 200, 255)) -> bytes:
@@ -613,6 +613,76 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
             )
             self.assertEqual(verified["g0_gate_verdict"], "PASS")
             self.assertTrue(verified["g0_gate_passed"])
+
+    def test_action_specific_pose_prompts_and_worker_bearer_auth(self) -> None:
+        from urllib.error import HTTPError
+
+        # 1. Non-attack actions must never hardcode sword-lunge prompts
+        for non_attack in ("idle", "hit", "victory", "death", "skill"):
+            pos, neg = build_action_pose_prompt(non_attack, "Vietnamese general")
+            self.assertNotIn("lunging forward with raised weapon swing", pos)
+            self.assertIn("Vietnamese general", pos)
+            self.assertTrue(len(neg) > 0)
+
+        atk_pos, _ = build_action_pose_prompt("attack", "Vietnamese general")
+        self.assertIn("lunging forward", atk_pos)
+
+        idle_pos, _ = build_action_pose_prompt("idle", "Vietnamese general")
+        death_pos, _ = build_action_pose_prompt("death", "Vietnamese general")
+        self.assertNotEqual(idle_pos, death_pos)
+
+        # 2. Optional Bearer token auth on GPUWorkerHTTPServer + FastAPI forwarding
+        worker = GPUWorkerHTTPServer(("127.0.0.1", 0), auth_token="lan_secret_2026")
+        w_port = worker.server_address[1]
+        threading.Thread(target=worker.serve_forever, daemon=True).start()
+        try:
+            # Missing token -> 401
+            with self.assertRaises(HTTPError) as ctx_no_tok:
+                urlopen(f"http://127.0.0.1:{w_port}/health", timeout=5)
+            self.assertEqual(ctx_no_tok.exception.code, 401)
+
+            # Wrong token -> 401
+            bad_req = Request(
+                f"http://127.0.0.1:{w_port}/health",
+                headers={"Authorization": "Bearer wrong_token"},
+            )
+            with self.assertRaises(HTTPError) as ctx_bad_tok:
+                urlopen(bad_req, timeout=5)
+            self.assertEqual(ctx_bad_tok.exception.code, 401)
+
+            # Correct token -> 200
+            ok_req = Request(
+                f"http://127.0.0.1:{w_port}/health",
+                headers={"Authorization": "Bearer lan_secret_2026"},
+            )
+            with urlopen(ok_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+            # FastAPI backend forwards gpu_worker_token automatically
+            try:
+                from pathlib import Path
+                import tempfile
+                from fastapi.testclient import TestClient
+                from backend.app import create_app
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    app = create_app(
+                        data_dir=Path(tmp),
+                        gpu_worker_url=f"http://127.0.0.1:{w_port}",
+                        gpu_worker_token="lan_secret_2026",
+                    )
+                    client = TestClient(app)
+                    h = client.get("/api/health")
+                    self.assertEqual(h.status_code, 200)
+                    self.assertTrue(h.json()["gpu_worker"]["reachable"])
+                    rec = client.get("/api/hardware-recommendation?style=chibi")
+                    self.assertEqual(rec.status_code, 200)
+                    self.assertEqual(rec.json()["source"], "gpu_worker")
+            except ImportError:
+                pass
+        finally:
+            worker.shutdown()
+            worker.server_close()
 
 
 
