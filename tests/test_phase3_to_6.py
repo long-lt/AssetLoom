@@ -259,6 +259,68 @@ class TestPhase3To6EndToEnd(unittest.TestCase):
             self.assertEqual(cut_qa["green_spill_pixels"], 0)
             self.assertLess(cut_qa["alpha_coverage"], 0.6)
 
+            # Step 4: Persisted studio_packages listing survives across refreshes
+            pkgs_all = client.get("/api/projects/svhk_e2e/packages")
+            self.assertEqual(pkgs_all.status_code, 200)
+            pkg_types = [row["package_type"] for row in pkgs_all.json()["packages"]]
+            # 2 atlases (default + multi-frame), 1 vfx, 1 nine_slice
+            self.assertEqual(pkg_types.count("atlas"), 2)
+            self.assertEqual(pkg_types.count("vfx"), 1)
+            self.assertEqual(pkg_types.count("nine_slice"), 1)
+
+            pkgs_vfx = client.get("/api/projects/svhk_e2e/packages?package_type=vfx")
+            self.assertEqual(pkgs_vfx.status_code, 200)
+            self.assertEqual(len(pkgs_vfx.json()["packages"]), 1)
+
+            # Hardware recommendation falls back to local_backend when no worker is running on default port
+            hw_local = client.get("/api/hardware-recommendation?style=painterly")
+            self.assertEqual(hw_local.status_code, 200)
+            self.assertIn(hw_local.json()["source"], {"local_backend", "gpu_worker"})
+
+            # Step 3: Multi-character scoping (independent master_rev per character_id & cross-character guard)
+            imp_c1 = client.post(
+                "/api/projects/svhk_e2e/assets/import",
+                json={"kind": "concept", "character_id": "VN-029", "image_b64": b64, "prompt_raw": "LTK v1"},
+            ).json()
+            self.assertEqual(imp_c1["character_id"], "VN-029")
+            m_c1_r1 = client.post(f"/api/assets/{imp_c1['asset_id']}/approve").json()
+            self.assertEqual(m_c1_r1["character_id"], "VN-029")
+            self.assertEqual(m_c1_r1["master_rev"], 1)
+
+            imp_c2 = client.post(
+                "/api/projects/svhk_e2e/assets/import",
+                json={"kind": "concept", "character_id": "VN-002", "image_b64": b64, "prompt_raw": "Trung Trac v1"},
+            ).json()
+            m_c2_r1 = client.post(f"/api/assets/{imp_c2['asset_id']}/approve").json()
+            self.assertEqual(m_c2_r1["character_id"], "VN-002")
+            self.assertEqual(m_c2_r1["master_rev"], 1)
+
+            # Second master for VN-029 increments VN-029 to rev 2 while VN-002 remains rev 1
+            rec_c1 = client.post(
+                f"/api/assets/{m_c1_r1['asset_id']}/recolor",
+                json={"source_hex": "#2D5FA0", "target_hex": "#3A7CA5", "tolerance": 50.0},
+            ).json()
+            self.assertEqual(rec_c1["character_id"], "VN-029")
+            m_c1_r2 = client.post(f"/api/assets/{rec_c1['asset_id']}/approve").json()
+            self.assertEqual(m_c1_r2["master_rev"], 2)
+
+            # Filter assets by character_id
+            only_vn002 = client.get("/api/projects/svhk_e2e/assets?character_id=VN-002").json()["assets"]
+            self.assertEqual(len(only_vn002), 2)  # draft + approved
+            self.assertTrue(all(a["character_id"] == "VN-002" for a in only_vn002))
+
+            # Cross-character Bible master assignment must fail with 400
+            cross_cb = client.post(
+                "/api/projects/svhk_e2e/characters",
+                json={
+                    "character_id": "VN-002",
+                    "name": "Trưng Trắc",
+                    "canonical_prompt": "heroine",
+                    "master_asset_id": m_c1_r1["asset_id"],
+                },
+            )
+            self.assertEqual(cross_cb.status_code, 400)
+
     def test_anchor_aligned_iou_recolor_and_gpu_worker_flux_helpers(self) -> None:
         from backend.storage import AssetLoomStore
         from prototype.hardware_advisor import HardwareProfile

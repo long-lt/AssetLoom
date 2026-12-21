@@ -17,6 +17,7 @@ export interface ProjectProfile {
 export interface AssetVersion {
   asset_id: string;
   project_id: string;
+  character_id: string | null;
   kind: "concept" | "character_master" | "edit" | "pose";
   status: "draft" | "approved";
   prompt_raw: string;
@@ -36,6 +37,7 @@ export interface AssetVersion {
 export interface JobRecord {
   job_id: string;
   project_id: string;
+  character_id?: string | null;
   job_type: "concept" | "inpaint" | "pose";
   status: "queued" | "running" | "succeeded" | "failed";
   result_asset_id: string | null;
@@ -74,6 +76,21 @@ export interface HardwareReport {
   tier: { id: string; summary: string };
   recommendations: ModelRec[];
   warnings: string[];
+  source?: "gpu_worker" | "local_backend";
+  worker_url?: string;
+}
+
+export interface StudioPackageRecord {
+  package_id: string;
+  project_id: string;
+  package_type: "atlas" | "vfx" | "nine_slice";
+  character_id: string | null;
+  source_asset_id: string | null;
+  label: string;
+  primary_sha256: string;
+  urls: Record<string, string>;
+  manifest: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface ExportRecord {
@@ -170,10 +187,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<AssetVersion>(r)),
-  approveAsset: (assetId: string) =>
-    fetch(`/api/assets/${encodeURIComponent(assetId)}/approve`, { method: "POST" }).then((r) =>
-      handleJson<AssetVersion>(r)
-    ),
+  approveAsset: (assetId: string, characterId?: string) =>
+    fetch(`/api/assets/${encodeURIComponent(assetId)}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(characterId ? { character_id: characterId } : {}),
+    }).then((r) => handleJson<AssetVersion>(r)),
   exportAsset: (assetId: string) =>
     fetch(`/api/assets/${encodeURIComponent(assetId)}/export`, {
       method: "POST",
@@ -193,6 +212,10 @@ export const api = {
   listExports: (projectId: string) =>
     fetch(`/api/projects/${encodeURIComponent(projectId)}/exports`).then((r) =>
       handleJson<{ exports: ExportRecord[] }>(r)
+    ),
+  listPackages: (projectId: string) =>
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/packages`).then((r) =>
+      handleJson<{ packages: StudioPackageRecord[] }>(r)
     ),
   runQa: (assetId: string, payload: Record<string, unknown>) =>
     fetch(`/api/assets/${encodeURIComponent(assetId)}/qa`, {

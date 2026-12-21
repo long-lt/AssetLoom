@@ -41,6 +41,17 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def normalize_optional_id(raw_id: Optional[str], field_name: str = "character_id") -> Optional[str]:
+    if raw_id is None:
+        return None
+    val = raw_id.strip()
+    if not val:
+        return None
+    if not SAFE_ID_RE.match(val):
+        raise ValueError(f"Invalid {field_name}: {raw_id!r}")
+    return val
+
+
 def normalize_hex_palette(palette: Optional[List[str]]) -> List[str]:
     """Validate and canonicalize Character Bible locked_palette hex colors.
 
@@ -147,6 +158,7 @@ class AssetLoomStore:
                 CREATE TABLE IF NOT EXISTS asset_versions (
                     asset_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    character_id TEXT,
                     kind TEXT NOT NULL,
                     status TEXT NOT NULL,
                     prompt_raw TEXT NOT NULL,
@@ -170,6 +182,7 @@ class AssetLoomStore:
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    character_id TEXT,
                     job_type TEXT NOT NULL,
                     status TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
@@ -203,8 +216,30 @@ class AssetLoomStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (project_id, character_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS studio_packages (
+                    package_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(project_id),
+                    package_type TEXT NOT NULL,
+                    character_id TEXT,
+                    source_asset_id TEXT,
+                    label TEXT NOT NULL,
+                    primary_sha256 TEXT NOT NULL,
+                    urls_json TEXT NOT NULL,
+                    manifest_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            # Safe schema migration for pre-existing SQLite databases
+            asset_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(asset_versions);").fetchall()
+            }
+            if "character_id" not in asset_cols:
+                conn.execute("ALTER TABLE asset_versions ADD COLUMN character_id TEXT;")
+            job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs);").fetchall()}
+            if "character_id" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN character_id TEXT;")
 
     def _blob_path(self, file_hash: str) -> Path:
         return self.blobs_dir / file_hash[:2] / f"{file_hash}.png"
@@ -325,6 +360,7 @@ class AssetLoomStore:
         seed: int,
         provider: str,
         model: str,
+        character_id: Optional[str] = None,
         parent_version_id: Optional[str] = None,
         reference_frame_id: Optional[str] = None,
         action: Optional[str] = None,
@@ -336,6 +372,14 @@ class AssetLoomStore:
         if kind not in {"concept", "character_master", "edit", "pose"}:
             raise ValueError(f"Invalid asset kind: {kind!r}")
         self.get_project(project_id)
+        resolved_char_id = normalize_optional_id(character_id, "character_id")
+        if resolved_char_id is None and parent_version_id:
+            try:
+                parent = self.get_asset(parent_version_id)
+                if parent["project_id"] == project_id:
+                    resolved_char_id = parent.get("character_id")
+            except KeyError:
+                pass
         file_hash, width, height = self.write_blob(png_bytes)
         asset_id = f"ast_{uuid.uuid4().hex[:12]}"
         now = utc_now()
@@ -343,15 +387,16 @@ class AssetLoomStore:
             conn.execute(
                 """
                 INSERT INTO asset_versions (
-                    asset_id, project_id, kind, status, prompt_raw, prompt_sent,
+                    asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
                     seed, provider, model, master_rev, master_sha256,
                     parent_version_id, reference_frame_id, action, mask_box_json,
                     feather_px, width, height, file_hash, created_at
-                ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     asset_id,
                     project_id,
+                    resolved_char_id,
                     kind,
                     prompt_raw,
                     prompt_sent,
@@ -382,19 +427,45 @@ class AssetLoomStore:
             raise KeyError(f"Unknown asset_id: {asset_id}")
         return self._row_to_asset(row)
 
-    def list_assets(self, project_id: str) -> List[Dict[str, Any]]:
+    def list_assets(
+        self,
+        project_id: str,
+        character_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         self.get_project(project_id)
+        norm_cid = normalize_optional_id(character_id, "character_id")
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM asset_versions WHERE project_id = ? ORDER BY created_at ASC",
-                (project_id,),
-            ).fetchall()
+            if norm_cid is not None:
+                rows = conn.execute(
+                    "SELECT * FROM asset_versions WHERE project_id = ? AND character_id = ? ORDER BY created_at ASC",
+                    (project_id, norm_cid),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM asset_versions WHERE project_id = ? ORDER BY created_at ASC",
+                    (project_id,),
+                ).fetchall()
         return [self._row_to_asset(r) for r in rows]
 
-    def approve_asset(self, asset_id: str) -> Dict[str, Any]:
-        """Create an immutable approved AssetVersion referencing the verified blob."""
+    def approve_asset(
+        self,
+        asset_id: str,
+        character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create an immutable approved AssetVersion referencing the verified blob.
+
+        Scales cleanly to multi-character projects by scoping `master_rev` per
+        `(project_id, character_id)` whenever `character_id` is assigned.
+        """
         src = self.get_asset(asset_id)
-        if src["status"] == "approved":
+        norm_cid = normalize_optional_id(character_id, "character_id")
+        src_cid = src.get("character_id")
+        if norm_cid and src_cid and norm_cid != src_cid:
+            raise ValueError(
+                f"Asset {asset_id} belongs to character {src_cid!r}, cannot approve as {norm_cid!r}"
+            )
+        resolved_cid = norm_cid or src_cid
+        if src["status"] == "approved" and src.get("character_id") == resolved_cid:
             return src
         # Verify blob integrity before locking as approved
         self.read_blob_verified(src["file_hash"])
@@ -406,28 +477,39 @@ class AssetLoomStore:
             new_kind = src["kind"]
             if src["kind"] in {"concept", "character_master", "edit"}:
                 new_kind = "character_master"
-                row = conn.execute(
-                    """
-                    SELECT COALESCE(MAX(master_rev), 0) AS max_rev
-                    FROM asset_versions
-                    WHERE project_id = ? AND status = 'approved' AND kind = 'character_master'
-                    """,
-                    (src["project_id"],),
-                ).fetchone()
+                if resolved_cid is not None:
+                    row = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                        FROM asset_versions
+                        WHERE project_id = ? AND character_id = ? AND status = 'approved' AND kind = 'character_master'
+                        """,
+                        (src["project_id"], resolved_cid),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                        FROM asset_versions
+                        WHERE project_id = ? AND character_id IS NULL AND status = 'approved' AND kind = 'character_master'
+                        """,
+                        (src["project_id"],),
+                    ).fetchone()
                 master_rev = int(row["max_rev"]) + 1
                 master_sha256 = src["file_hash"]
             conn.execute(
                 """
                 INSERT INTO asset_versions (
-                    asset_id, project_id, kind, status, prompt_raw, prompt_sent,
+                    asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
                     seed, provider, model, master_rev, master_sha256,
                     parent_version_id, reference_frame_id, action, mask_box_json,
                     feather_px, width, height, file_hash, created_at
-                ) VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
                     src["project_id"],
+                    resolved_cid,
                     new_kind,
                     src["prompt_raw"],
                     src["prompt_sent"],
@@ -456,19 +538,26 @@ class AssetLoomStore:
         d["payload"] = json.loads(d.pop("payload_json"))
         return d
 
-    def create_job(self, project_id: str, job_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def create_job(
+        self,
+        project_id: str,
+        job_type: str,
+        payload: Dict[str, Any],
+        character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         self.get_project(project_id)
+        norm_cid = normalize_optional_id(character_id, "character_id")
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         now = utc_now()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, project_id, job_type, status, payload_json,
+                    job_id, project_id, character_id, job_type, status, payload_json,
                     result_asset_id, error_message, created_at, updated_at
-                ) VALUES (?, ?, ?, 'queued', ?, NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'queued', ?, NULL, NULL, ?, ?)
                 """,
-                (job_id, project_id, job_type, json.dumps(payload, ensure_ascii=False), now, now),
+                (job_id, project_id, norm_cid, job_type, json.dumps(payload, ensure_ascii=False), now, now),
             )
         return self.get_job(job_id)
 
@@ -558,6 +647,7 @@ class AssetLoomStore:
             {
                 "export_id": export_id,
                 "project_id": asset["project_id"],
+                "character_id": asset.get("character_id"),
                 "asset_id": asset["asset_id"],
                 "master_rev": asset["master_rev"],
                 "master_sha256": asset["master_sha256"],
@@ -572,6 +662,7 @@ class AssetLoomStore:
             "schema": "assetloom-export-v1",
             "export_id": export_id,
             "project_id": asset["project_id"],
+            "character_id": asset.get("character_id"),
             "asset_id": asset["asset_id"],
             "kind": asset["kind"],
             "status": asset["status"],
@@ -671,6 +762,10 @@ class AssetLoomStore:
             master = self.get_asset(master_asset_id)
             if master["project_id"] != project_id or master["status"] != "approved":
                 raise ValueError("master_asset_id must be an approved asset in the same project")
+            if master.get("character_id") and master["character_id"] != character_id:
+                raise ValueError(
+                    f"master_asset_id {master_asset_id!r} belongs to character {master['character_id']!r}, not {character_id!r}"
+                )
         if turnaround_asset_ids:
             for tid in turnaround_asset_ids:
                 t_asset = self.get_asset(tid)
@@ -727,3 +822,86 @@ class AssetLoomStore:
                 (project_id,),
             ).fetchall()
         return [self._row_to_bible(r) for r in rows]
+
+    # --- Studio Packages (Phase 4-6: Atlas, VFX, UI 9-Slice) ---
+
+    def _row_to_package(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["urls"] = json.loads(d.pop("urls_json"))
+        d["manifest"] = json.loads(d.pop("manifest_json"))
+        return d
+
+    def record_studio_package(
+        self,
+        *,
+        package_id: str,
+        project_id: str,
+        package_type: str,
+        label: str,
+        primary_sha256: str,
+        urls: Dict[str, str],
+        manifest: Dict[str, Any],
+        character_id: Optional[str] = None,
+        source_asset_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if package_type not in {"atlas", "vfx", "nine_slice"}:
+            raise ValueError(f"Unsupported package_type: {package_type!r}")
+        if not SAFE_ID_RE.match(package_id):
+            raise ValueError(f"Invalid package_id: {package_id!r}")
+        self.get_project(project_id)
+        norm_cid = normalize_optional_id(character_id, "character_id")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO studio_packages (
+                    package_id, project_id, package_type, character_id,
+                    source_asset_id, label, primary_sha256, urls_json,
+                    manifest_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    package_id,
+                    project_id,
+                    package_type,
+                    norm_cid,
+                    source_asset_id,
+                    label,
+                    primary_sha256,
+                    json.dumps(urls, ensure_ascii=False),
+                    json.dumps(manifest, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get_studio_package(package_id)
+
+    def get_studio_package(self, package_id: str) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM studio_packages WHERE package_id = ?",
+                (package_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown package_id: {package_id}")
+        return self._row_to_package(row)
+
+    def list_studio_packages(
+        self,
+        project_id: str,
+        package_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        self.get_project(project_id)
+        if package_type is not None and package_type not in {"atlas", "vfx", "nine_slice"}:
+            raise ValueError(f"Unsupported package_type: {package_type!r}")
+        with self._lock, self._connect() as conn:
+            if package_type:
+                rows = conn.execute(
+                    "SELECT * FROM studio_packages WHERE project_id = ? AND package_type = ? ORDER BY created_at DESC",
+                    (project_id, package_type),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM studio_packages WHERE project_id = ? ORDER BY created_at DESC",
+                    (project_id,),
+                ).fetchall()
+        return [self._row_to_package(r) for r in rows]

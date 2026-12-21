@@ -41,6 +41,7 @@ from backend.image_ops import (  # noqa: E402
     composite_with_mask,
     cutout_solid_background,
     infill_masked_region,
+    render_openpose_skeleton,
 )
 from prototype.hardware_advisor import (  # noqa: E402
     HardwareProfile,
@@ -220,7 +221,12 @@ class DiffusersEngine:
         except Exception:
             pass
 
-    def _load_pipeline(self, task: str, plan: Dict[str, Any]) -> Tuple[Any, float]:
+    def _load_pipeline(
+        self,
+        task: str,
+        plan: Dict[str, Any],
+        controlnet_model: Optional[str] = None,
+    ) -> Tuple[Any, float]:
         rt = check_ai_runtime()
         if not rt["runtime_ready"]:
             missing = ", ".join(rt["missing"])
@@ -236,7 +242,7 @@ class DiffusersEngine:
             AutoPipelineForText2Image,
         )
 
-        key = (task, plan["model_id"], plan["precision"])
+        key = (task, plan["model_id"], plan["precision"], controlnet_model or "")
         if self._pipeline is not None and self._loaded_key == key:
             return self._pipeline, 0.0
         # Free previous pipeline before loading a different task/model to avoid OOM on 8-12GB GPUs
@@ -267,6 +273,12 @@ class DiffusersEngine:
             kwargs["torch_dtype"] = dtype
             if dtype == torch.float16:
                 kwargs["variant"] = "fp16"
+
+        if controlnet_model and task == "pose":
+            from diffusers import ControlNetModel  # type: ignore
+
+            cn_kwargs = {"torch_dtype": dtype, "use_safetensors": True}
+            kwargs["controlnet"] = ControlNetModel.from_pretrained(controlnet_model, **cn_kwargs)
 
         if task == "inpaint":
             cls = AutoPipelineForInpainting
@@ -428,6 +440,9 @@ class DiffusersEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
         reference_frame_png: Optional[bytes] = None,
+        pose_skeleton_png: Optional[bytes] = None,
+        controlnet_model: Optional[str] = None,
+        controlnet_scale: float = 0.75,
         ip_adapter_repo: Optional[str] = None,
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
@@ -441,10 +456,14 @@ class DiffusersEngine:
                 if ref_im.size != master.size:
                     ref_im = ref_im.resize(master.size, Image.Resampling.LANCZOS)
                 init_img = Image.blend(master, ref_im, alpha=0.25)
+            resolved_cn = controlnet_model or os.environ.get("ASSETLOOM_CONTROLNET_MODEL")
+            resolved_ipa_repo = ip_adapter_repo or os.environ.get("ASSETLOOM_IP_ADAPTER_REPO")
+            resolved_ipa_weight = ip_adapter_weight or os.environ.get("ASSETLOOM_IP_ADAPTER_WEIGHT")
             plan = self.resolve_plan(style, model_id=model_id, width=master.width, height=master.height, steps=steps)
-            pipe, load_s = self._load_pipeline("pose", plan)
+            pipe, load_s = self._load_pipeline("pose", plan, controlnet_model=resolved_cn)
             import torch  # type: ignore
 
+            pose_conditioning = "img2img_only"
             identity_adapter = "img2img_only"
             pose_kwargs: Dict[str, Any] = {
                 "prompt": f"{prompt}, action pose: {action}, keep exact character identity and outfit",
@@ -453,16 +472,24 @@ class DiffusersEngine:
                 "num_inference_steps": plan["steps"],
                 "generator": torch.Generator(device="cpu").manual_seed(int(seed)),
             }
-            if ip_adapter_repo and hasattr(pipe, "load_ip_adapter"):
+            if resolved_cn:
+                skel_bytes = pose_skeleton_png or render_openpose_skeleton(master.size, action=action)
+                skel_img = Image.open(io.BytesIO(skel_bytes)).convert("RGB")
+                if skel_img.size != master.size:
+                    skel_img = skel_img.resize(master.size, Image.Resampling.NEAREST)
+                pose_kwargs["control_image"] = skel_img
+                pose_kwargs["controlnet_conditioning_scale"] = float(controlnet_scale)
+                pose_conditioning = f"controlnet_openpose:{resolved_cn}@{controlnet_scale}"
+            if resolved_ipa_repo and hasattr(pipe, "load_ip_adapter"):
                 pipe.load_ip_adapter(
-                    ip_adapter_repo,
+                    resolved_ipa_repo,
                     subfolder="sdxl_models" if "xl" in plan["model_id"].lower() else "models",
-                    weight_name=ip_adapter_weight or "ip-adapter_sdxl.bin",
+                    weight_name=resolved_ipa_weight or "ip-adapter_sdxl.bin",
                 )
                 if hasattr(pipe, "set_ip_adapter_scale"):
                     pipe.set_ip_adapter_scale(float(ip_adapter_scale))
                 pose_kwargs["ip_adapter_image"] = master
-                identity_adapter = f"ip_adapter:{ip_adapter_repo}@{ip_adapter_scale}"
+                identity_adapter = f"ip_adapter:{resolved_ipa_repo}@{ip_adapter_scale}"
             if not is_flux_model(plan["model_id"]) and negative_prompt:
                 pose_kwargs["negative_prompt"] = negative_prompt
             t0 = time.perf_counter()
@@ -479,6 +506,7 @@ class DiffusersEngine:
                 "device": self.hw.gpu_name or self.hw.cpu_name,
                 "action": action,
                 "used_reference_frame": reference_frame_png is not None,
+                "pose_conditioning": pose_conditioning,
                 "identity_adapter": identity_adapter,
                 "width": img.width,
                 "height": img.height,
@@ -549,10 +577,52 @@ class ComfyUILocalEngine:
             return [str(x) for x in raw[0]]
         return []
 
+    def list_installed_controlnets(self) -> List[str]:
+        try:
+            info = self._http_json("/object_info/ControlNetLoader", timeout=5.0)
+        except RuntimeError:
+            return []
+        raw = info.get("ControlNetLoader", {}).get("input", {}).get("required", {}).get("control_net_name", [[]])
+        if isinstance(raw, list) and raw and isinstance(raw[0], list):
+            return [str(x) for x in raw[0]]
+        return []
+
+    def has_ipadapter_nodes(self) -> bool:
+        try:
+            info = self._http_json("/object_info/IPAdapterUnifiedLoader", timeout=5.0)
+        except RuntimeError:
+            return False
+        return "IPAdapterUnifiedLoader" in info
+
+    def resolve_controlnet(self, requested_controlnet: Optional[str] = None) -> Optional[str]:
+        installed = self.list_installed_controlnets()
+        if not installed:
+            if requested_controlnet:
+                raise RuntimeError(
+                    f"Requested ControlNet {requested_controlnet!r}, but no ControlNet checkpoints are installed in local ComfyUI"
+                )
+            return None
+        if requested_controlnet:
+            if requested_controlnet in installed:
+                return requested_controlnet
+            for cn in installed:
+                if requested_controlnet.lower() in cn.lower():
+                    return cn
+            raise RuntimeError(
+                f"Requested ControlNet {requested_controlnet!r} not found in installed ControlNets: {installed}"
+            )
+        for cn in installed:
+            low = cn.lower()
+            if "openpose" in low or "pose" in low:
+                return cn
+        return None
+
     def check_runtime(self) -> Dict[str, Any]:
         try:
             stats = self._http_json("/system_stats", timeout=5.0)
             ckpts = self.list_installed_checkpoints()
+            controlnets = self.list_installed_controlnets()
+            ipa_ready = self.has_ipadapter_nodes()
             sys_info = stats.get("system", {})
             devices = stats.get("devices", [])
             has_cuda = any(str(d.get("type", "")).lower() == "cuda" for d in devices)
@@ -567,6 +637,8 @@ class ComfyUILocalEngine:
                 "cuda_available": has_cuda,
                 "mps_available": False,
                 "installed_checkpoints": ckpts,
+                "installed_controlnets": controlnets,
+                "ipadapter_available": ipa_ready,
                 "runtime_ready": bool(ckpts),
                 "missing": [] if ckpts else ["local_sdxl_checkpoint"],
             }
@@ -763,18 +835,30 @@ class ComfyUILocalEngine:
     ) -> Dict[str, Any]:
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
-            orig = Image.open(io.BytesIO(original_png)).convert("RGB")
+            seeded_png = infill_masked_region(
+                original_png, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+            )
+            orig = Image.open(io.BytesIO(seeded_png)).convert("RGB")
             orig_buf = io.BytesIO()
             orig.save(orig_buf, format="PNG")
+            soft_mask, _ = build_mask(
+                orig.size, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
+            )
+            mask_rgb_buf = io.BytesIO()
+            soft_mask.convert("RGB").save(mask_rgb_buf, format="PNG")
             plan = self.resolve_plan(style, model_id=ckpt, width=orig.width, height=orig.height, steps=steps)
             uploaded = self._upload_image(orig_buf.getvalue(), f"inpaint_{seed}.png")
+            uploaded_mask = self._upload_image(mask_rgb_buf.getvalue(), f"inpaint_mask_{seed}.png")
             workflow = {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
                 "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative_prompt, "clip": ["1", 1]}},
                 "4": {"class_type": "LoadImage", "inputs": {"image": uploaded}},
-                "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
-                "6": {
+                "5": {"class_type": "LoadImage", "inputs": {"image": uploaded_mask}},
+                "6": {"class_type": "ImageToMask", "inputs": {"image": ["5", 0], "channel": "red"}},
+                "7": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
+                "8": {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["7", 0], "mask": ["6", 0]}},
+                "9": {
                     "class_type": "KSampler",
                     "inputs": {
                         "seed": int(seed),
@@ -782,15 +866,15 @@ class ComfyUILocalEngine:
                         "cfg": 5.5,
                         "sampler_name": "euler",
                         "scheduler": "normal",
-                        "denoise": 0.65,
+                        "denoise": 0.88,
                         "model": ["1", 0],
                         "positive": ["2", 0],
                         "negative": ["3", 0],
-                        "latent_image": ["5", 0],
+                        "latent_image": ["8", 0],
                     },
                 },
-                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
-                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "assetloom_inpaint"}},
+                "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["1", 2]}},
+                "11": {"class_type": "SaveImage", "inputs": {"images": ["10", 0], "filename_prefix": "assetloom_inpaint"}},
             }
             is_cold = self._loaded_checkpoint != ckpt
             gen_raw, elapsed_s, peak_mib = self._execute_workflow(workflow)
@@ -807,6 +891,7 @@ class ComfyUILocalEngine:
                 "model": ckpt,
                 "precision": plan["precision"],
                 "device": self.hw.gpu_name or self.hw.cpu_name,
+                "inpaint_mode": "latent_noise_mask_infill",
                 "width": orig.width,
                 "height": orig.height,
                 "steps": plan["steps"],
@@ -899,13 +984,24 @@ class ComfyUILocalEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
         reference_frame_png: Optional[bytes] = None,
+        pose_skeleton_png: Optional[bytes] = None,
+        controlnet_model: Optional[str] = None,
+        controlnet_scale: float = 0.75,
         ip_adapter_repo: Optional[str] = None,
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
     ) -> Dict[str, Any]:
-        del ip_adapter_repo, ip_adapter_weight, ip_adapter_scale
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
+            requested_cn = controlnet_model or os.environ.get("ASSETLOOM_CONTROLNET_MODEL")
+            resolved_cn = self.resolve_controlnet(requested_cn)
+            ipa_requested = bool(ip_adapter_repo or ip_adapter_weight or os.environ.get("ASSETLOOM_IP_ADAPTER_WEIGHT"))
+            ipa_available = self.has_ipadapter_nodes()
+            if ipa_requested and not ipa_available:
+                raise RuntimeError(
+                    "IP-Adapter was requested, but IPAdapterUnifiedLoader nodes are not installed in local ComfyUI"
+                )
+
             init_img = self._build_pose_prior_init(
                 master_png, action=action, reference_frame_png=reference_frame_png
             )
@@ -921,29 +1017,85 @@ class ComfyUILocalEngine:
             pose_negative = (
                 f"standing still, static neutral pose, symmetrical standing stance, {negative_prompt}".strip(", ")
             )
-            workflow = {
+            workflow: Dict[str, Any] = {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_prompt, "clip": ["1", 1]}},
                 "3": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_negative, "clip": ["1", 1]}},
                 "4": {"class_type": "LoadImage", "inputs": {"image": uploaded}},
                 "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
-                "6": {
-                    "class_type": "KSampler",
+            }
+            model_ref: List[Any] = ["1", 0]
+            pos_ref: List[Any] = ["2", 0]
+            neg_ref: List[Any] = ["3", 0]
+            pose_conditioning = "pose_prior_img2img"
+            identity_adapter = "comfyui_img2img_local_sdxl"
+
+            if resolved_cn:
+                skel_bytes = pose_skeleton_png or render_openpose_skeleton(init_img.size, action=action)
+                uploaded_skel = self._upload_image(skel_bytes, f"pose_skel_{action}_{seed}.png")
+                workflow["20"] = {"class_type": "ControlNetLoader", "inputs": {"control_net_name": resolved_cn}}
+                workflow["21"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_skel}}
+                workflow["22"] = {
+                    "class_type": "ControlNetApplyAdvanced",
                     "inputs": {
-                        "seed": int(seed),
-                        "steps": plan["steps"],
-                        "cfg": 6.5,
-                        "sampler_name": "euler",
-                        "scheduler": "normal",
-                        "denoise": float(strength),
-                        "model": ["1", 0],
-                        "positive": ["2", 0],
-                        "negative": ["3", 0],
-                        "latent_image": ["5", 0],
+                        "positive": pos_ref,
+                        "negative": neg_ref,
+                        "control_net": ["20", 0],
+                        "image": ["21", 0],
+                        "strength": float(controlnet_scale),
+                        "start_percent": 0.0,
+                        "end_percent": 0.85,
+                        "vae": ["1", 2],
                     },
+                }
+                pos_ref = ["22", 0]
+                neg_ref = ["22", 1]
+                pose_conditioning = f"controlnet_openpose:{resolved_cn}@{controlnet_scale}"
+
+            if ipa_available and float(ip_adapter_scale) > 0.0:
+                master_rgb_buf = io.BytesIO()
+                Image.open(io.BytesIO(master_png)).convert("RGB").save(master_rgb_buf, format="PNG")
+                uploaded_raw_master = self._upload_image(master_rgb_buf.getvalue(), f"pose_identity_{seed}.png")
+                preset = ip_adapter_weight or os.environ.get("ASSETLOOM_IP_ADAPTER_WEIGHT") or "PLUS (high strength)"
+                workflow["30"] = {
+                    "class_type": "IPAdapterUnifiedLoader",
+                    "inputs": {"model": model_ref, "preset": preset},
+                }
+                workflow["31"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_raw_master}}
+                workflow["32"] = {
+                    "class_type": "IPAdapter",
+                    "inputs": {
+                        "model": ["30", 0],
+                        "ipadapter": ["30", 1],
+                        "image": ["31", 0],
+                        "weight": float(ip_adapter_scale),
+                        "start_at": 0.0,
+                        "end_at": 1.0,
+                        "weight_type": "standard",
+                    },
+                }
+                model_ref = ["32", 0]
+                identity_adapter = f"ip_adapter:{preset}@{ip_adapter_scale}"
+
+            workflow["6"] = {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": int(seed),
+                    "steps": plan["steps"],
+                    "cfg": 6.5,
+                    "sampler_name": "euler",
+                    "scheduler": "normal",
+                    "denoise": float(strength),
+                    "model": model_ref,
+                    "positive": pos_ref,
+                    "negative": neg_ref,
+                    "latent_image": ["5", 0],
                 },
-                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
-                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "assetloom_pose"}},
+            }
+            workflow["7"] = {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}}
+            workflow["8"] = {
+                "class_type": "SaveImage",
+                "inputs": {"images": ["7", 0], "filename_prefix": "assetloom_pose"},
             }
             is_cold = self._loaded_checkpoint != ckpt
             raw_png, elapsed_s, peak_mib = self._execute_workflow(workflow)
@@ -959,7 +1111,8 @@ class ComfyUILocalEngine:
                 "device": self.hw.gpu_name or self.hw.cpu_name,
                 "action": action,
                 "used_reference_frame": reference_frame_png is not None,
-                "identity_adapter": "comfyui_img2img_local_sdxl",
+                "pose_conditioning": pose_conditioning,
+                "identity_adapter": identity_adapter,
                 "width": im.width,
                 "height": im.height,
                 "steps": plan["steps"],
@@ -1112,6 +1265,8 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     raise ValueError("prompt, action, and master_image_b64 are required")
                 ref_b64 = body.get("reference_frame_b64")
                 ref_png = base64.b64decode(ref_b64) if isinstance(ref_b64, str) and ref_b64 else None
+                skel_b64 = body.get("pose_skeleton_b64")
+                skel_png = base64.b64decode(skel_b64) if isinstance(skel_b64, str) and skel_b64 else None
                 res = self.server.engine.generate_pose(
                     master_png=base64.b64decode(master_b64),
                     action=action,
@@ -1123,6 +1278,9 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     model_id=body.get("model_id"),
                     steps=body.get("steps"),
                     reference_frame_png=ref_png,
+                    pose_skeleton_png=skel_png,
+                    controlnet_model=body.get("controlnet_model"),
+                    controlnet_scale=float(body.get("controlnet_scale", 0.75)),
                     ip_adapter_repo=body.get("ip_adapter_repo"),
                     ip_adapter_weight=body.get("ip_adapter_weight"),
                     ip_adapter_scale=float(body.get("ip_adapter_scale", 0.6)),

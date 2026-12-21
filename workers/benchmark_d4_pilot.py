@@ -511,6 +511,210 @@ def run_d4_benchmark(
     return report
 
 
+def verify_existing_d4_benchmark(
+    *,
+    out_dir: Path,
+    target_cell_px: int = 256,
+    min_pose_iou: float = 0.25,
+    max_pose_iou: float = 0.90,
+    min_pose_embedding: float = 0.70,
+    review_verdicts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Re-verify rendered D4 PNG artifacts on disk and apply fail-closed human review bindings."""
+    out_dir = Path(out_dir)
+    report_path = out_dir / "g0_d4_report.json"
+    if not report_path.is_file():
+        raise FileNotFoundError(f"Existing G0 report not found: {report_path}")
+    prior = json.loads(report_path.read_text(encoding="utf-8"))
+    prior_by_style = {str(c.get("style")): c for c in prior.get("cases", []) if isinstance(c, dict)}
+
+    results: List[Dict[str, Any]] = []
+    render_succeeded = True
+    all_auto_qa_passed = True
+    blockers: List[str] = []
+
+    for case in D4_BENCHMARK_CASES:
+        style = case["style"]
+        prev_entry = dict(prior_by_style.get(style) or {})
+        full_path = out_dir / f"d4_{style}_full.png"
+        inp_path = out_dir / f"d4_{style}_inpaint.png"
+        pose_path = out_dir / f"d4_{style}_pose.png"
+        thumb_path = out_dir / f"d4_{style}_{target_cell_px}px.png"
+        inp_thumb = out_dir / f"d4_{style}_inpaint_{target_cell_px}px.png"
+        pose_thumb = out_dir / f"d4_{style}_pose_{target_cell_px}px.png"
+
+        required_files = [full_path, inp_path, pose_path, thumb_path, inp_thumb, pose_thumb]
+        missing_files = [p.name for p in required_files if not p.is_file()]
+        if missing_files:
+            render_succeeded = False
+            all_auto_qa_passed = False
+            msg = f"Missing rendered artifact(s): {', '.join(missing_files)}"
+            blockers.append(f"[{style}] {msg}")
+            results.append(
+                {
+                    "style": style,
+                    "label": case["label"],
+                    "status": "failed",
+                    "error": msg,
+                    "auto_qa_verdict": "fail",
+                    "qa_failure_reasons": [msg],
+                    "review_binding": None,
+                    "human_review": _parse_human_review(style, review_verdicts, None),
+                }
+            )
+            continue
+
+        png_bytes = full_path.read_bytes()
+        inp_bytes = inp_path.read_bytes()
+        pose_bytes = pose_path.read_bytes()
+
+        expected_binding = {
+            "target_cell_px": int(target_cell_px),
+            "master_preview_sha256": hashlib.sha256(thumb_path.read_bytes()).hexdigest(),
+            "inpaint_preview_sha256": hashlib.sha256(inp_thumb.read_bytes()).hexdigest(),
+            "pose_preview_sha256": hashlib.sha256(pose_thumb.read_bytes()).hexdigest(),
+        }
+
+        master_im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+        w, h = master_im.size
+        if style == "chibi":
+            mask_box = (int(w * 0.36), int(h * 0.50), int(w * 0.64), int(h * 0.72))
+        else:
+            mask_box = (int(w * 0.36), int(h * 0.28), int(w * 0.64), int(h * 0.52))
+
+        outside_ok = verify_outside_mask_preserved(png_bytes, inp_bytes, mask_box=mask_box, feather_px=4)
+        qa_edit = evaluate_asset_qa(inp_bytes, reference_png=png_bytes, mask_box=mask_box, feather_px=4)
+        master_cut = cutout_solid_background(png_bytes, tolerance=42.0, despill_green=True)
+        pose_cut = cutout_solid_background(pose_bytes, tolerance=42.0, despill_green=True)
+        qa_master = evaluate_asset_qa(master_cut)
+        qa_pose = evaluate_asset_qa(pose_cut, reference_png=master_cut)
+        qa_gate = evaluate_g0_case_verdict(
+            qa_master=qa_master,
+            qa_pose=qa_pose,
+            outside_mask_preserved=outside_ok,
+            outside_mask_rgb_diff=qa_edit.get("outside_mask_rgb_diff"),
+            min_pose_iou=min_pose_iou,
+            max_pose_iou=max_pose_iou,
+            min_pose_embedding=min_pose_embedding,
+        )
+        if not qa_gate["passed"]:
+            all_auto_qa_passed = False
+            for reason in qa_gate["failure_reasons"]:
+                blockers.append(f"[{style}] {reason}")
+
+        human = _parse_human_review(style, review_verdicts, expected_binding)
+        if human["verdict"] == "rejected":
+            blockers.append(f"[{style}] Duyệt bằng mắt TỪ CHỐI: {human['notes'] or 'rejected'}")
+        elif human["verdict"] == "pending":
+            if human.get("stale"):
+                blockers.append(f"[{style}] {human['notes']}")
+            else:
+                blockers.append(f"[{style}] Chưa có xác nhận duyệt bằng mắt ở {target_cell_px}px (pending).")
+
+        prev_entry.update(
+            {
+                "style": style,
+                "label": case["label"],
+                "status": "succeeded",
+                "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                "outside_mask_preserved": outside_ok,
+                "outside_mask_rgb_diff": qa_edit.get("outside_mask_rgb_diff"),
+                "qa_master_passed": qa_master.get("passed"),
+                "qa_master_touches_edge": qa_master.get("touches_edge"),
+                "qa_master_alpha": qa_master.get("alpha_coverage"),
+                "qa_master_issues": qa_master.get("issues"),
+                "qa_pose_passed": qa_pose.get("passed"),
+                "qa_pose_touches_edge": qa_pose.get("touches_edge"),
+                "qa_pose_silhouette_iou": qa_pose.get("silhouette_iou"),
+                "qa_pose_embedding_sim": qa_pose.get("embedding_similarity"),
+                "qa_pose_issues": qa_pose.get("issues"),
+                "auto_qa_verdict": qa_gate["verdict"],
+                "qa_failure_reasons": qa_gate["failure_reasons"],
+                "full_image": full_path.name,
+                "preview_256px": thumb_path.name,
+                "inpaint_preview_256px": inp_thumb.name,
+                "pose_preview_256px": pose_thumb.name,
+                "review_binding": expected_binding,
+                "human_review": human,
+            }
+        )
+        results.append(prev_entry)
+
+    human_verdicts = [r["human_review"]["verdict"] for r in results]
+    if any(v == "rejected" for v in human_verdicts):
+        human_review_status = "rejected"
+    elif all(v == "approved" for v in human_verdicts):
+        human_review_status = "approved"
+    else:
+        human_review_status = "pending"
+
+    auto_qa_passed = render_succeeded and all_auto_qa_passed
+    if not render_succeeded or not auto_qa_passed or human_review_status == "rejected":
+        g0_gate_verdict = "FAIL"
+    elif human_review_status == "approved":
+        g0_gate_verdict = "PASS"
+    else:
+        g0_gate_verdict = "PENDING_HUMAN_REVIEW"
+
+    report = {
+        "schema": "assetloom-g0-d4-benchmark-v1",
+        "generated_at": prior.get("generated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "worker_url": prior.get("worker_url", "verified_existing_artifacts"),
+        "target_cell_px": target_cell_px,
+        "hardware": prior.get("hardware"),
+        "runtime": prior.get("runtime"),
+        "all_styles_succeeded": render_succeeded,
+        "render_succeeded": render_succeeded,
+        "auto_qa_passed": auto_qa_passed,
+        "human_review_status": human_review_status,
+        "g0_gate_verdict": g0_gate_verdict,
+        "g0_gate_passed": g0_gate_verdict == "PASS",
+        "blockers": blockers,
+        "cases": results,
+    }
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    md_path = out_dir / "g0_d4_report.md"
+    lines = [
+        "# Biên bản Benchmark Phase 0 — 3 Phong cách D4 (G0)",
+        "",
+        f"- Thời gian render: `{report['generated_at']}`",
+        f"- Thời gian đối soát/duyệt: `{report['reviewed_at']}`",
+        f"- Worker: `{report['worker_url']}`",
+        f"- Kết quả sinh ảnh (`render_succeeded`): **{'OK' if render_succeeded else 'FAIL'}**",
+        f"- Kết quả Auto-QA (`auto_qa_passed`): **{'PASS' if auto_qa_passed else 'FAIL'}**",
+        f"- Duyệt bằng mắt {target_cell_px}px (`human_review_status`): **{human_review_status.upper()}**",
+        f"- **PHÁN QUYẾT CỔNG G0 (`g0_gate_verdict`): `{g0_gate_verdict}`**",
+        "",
+        f"| Phong cách | Render | Auto-QA | Duyệt mắt {target_cell_px}px | Concept (s) | Inpaint / Ngoài mask | Pose / IoU / Emb | Lý do rớt / Ghi chú |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+    for r in results:
+        if r["status"] == "succeeded":
+            inp_col = f"{r.get('inpaint_s', 'N/A')}s / {'OK' if r.get('outside_mask_preserved') else 'FAIL'}"
+            pose_col = (
+                f"{r.get('pose_s', 'N/A')}s / {r.get('qa_pose_silhouette_iou', 'N/A')} / "
+                f"{r.get('qa_pose_embedding_sim', 'N/A')}"
+            )
+            notes = "; ".join(r.get("qa_failure_reasons") or []) or r["human_review"].get("notes", "")
+        else:
+            inp_col = "N/A"
+            pose_col = "N/A"
+            notes = r.get("error", "")
+        lines.append(
+            f"| {r['style']} | {r['status']} | {r['auto_qa_verdict'].upper()} | "
+            f"{r['human_review']['verdict'].upper()} | {r.get('generation_s', 'N/A')} | "
+            f"{inp_col} | {pose_col} | {notes} |"
+        )
+    if blockers:
+        lines.extend(["", "## Danh sách Blockers cần sửa trước khi qua G0", ""])
+        for b in blockers:
+            lines.append(f"- {b}")
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return report
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run Phase 0 D4 real benchmark against GPU Worker.")
     parser.add_argument("--worker-url", default="http://127.0.0.1:18770")
@@ -530,24 +734,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Optional JSON file with explicit human visual review verdicts at 256px per D4 style.",
     )
+    parser.add_argument(
+        "--verify-existing",
+        action="store_true",
+        help="Verify rendered PNG artifacts and apply human review bindings in --out-dir without re-rendering.",
+    )
     args = parser.parse_args(argv)
     review_verdicts: Optional[Dict[str, Any]] = None
     if args.review_file is not None:
         review_verdicts = json.loads(args.review_file.read_text(encoding="utf-8"))
-    report = run_d4_benchmark(
-        worker_url=args.worker_url,
-        out_dir=args.out_dir,
-        target_cell_px=args.cell_px,
-        seed=args.seed,
-        model_id=args.model_id,
-        width=args.width,
-        height=args.height,
-        pose_strength=args.pose_strength,
-        min_pose_iou=args.min_pose_iou,
-        max_pose_iou=args.max_pose_iou,
-        min_pose_embedding=args.min_pose_embedding,
-        review_verdicts=review_verdicts,
-    )
+    if args.verify_existing:
+        report = verify_existing_d4_benchmark(
+            out_dir=args.out_dir,
+            target_cell_px=args.cell_px,
+            min_pose_iou=args.min_pose_iou,
+            max_pose_iou=args.max_pose_iou,
+            min_pose_embedding=args.min_pose_embedding,
+            review_verdicts=review_verdicts,
+        )
+    else:
+        report = run_d4_benchmark(
+            worker_url=args.worker_url,
+            out_dir=args.out_dir,
+            target_cell_px=args.cell_px,
+            seed=args.seed,
+            model_id=args.model_id,
+            width=args.width,
+            height=args.height,
+            pose_strength=args.pose_strength,
+            min_pose_iou=args.min_pose_iou,
+            max_pose_iou=args.max_pose_iou,
+            min_pose_embedding=args.min_pose_embedding,
+            review_verdicts=review_verdicts,
+        )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     if report["g0_gate_verdict"] == "PASS":
         return 0

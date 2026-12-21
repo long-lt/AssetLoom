@@ -27,9 +27,22 @@ export function HardwareAdvisorPanel({
   return (
     <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-slate-100">
-          Gợi ý Model AI theo cấu hình PC thật
-        </h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold text-slate-100">
+            Gợi ý Model AI theo cấu hình PC thật
+          </h2>
+          {report?.source && (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                report.source === "gpu_worker"
+                  ? "bg-emerald-950 text-emerald-300"
+                  : "bg-slate-800 text-slate-300"
+              }`}
+            >
+              Nguồn: {report.source === "gpu_worker" ? "GPU Worker" : "Local Backend"}
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           <select
             value={style}

@@ -13,9 +13,18 @@ from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw
 
-from backend.image_ops import cutout_solid_background, verify_outside_mask_preserved
+from backend.image_ops import (
+    cutout_solid_background,
+    render_openpose_skeleton,
+    verify_outside_mask_preserved,
+)
 from backend.qa_metrics import evaluate_asset_qa
-from workers.benchmark_d4_pilot import evaluate_g0_case_verdict, main as g0_main, run_d4_benchmark
+from workers.benchmark_d4_pilot import (
+    evaluate_g0_case_verdict,
+    main as g0_main,
+    run_d4_benchmark,
+    verify_existing_d4_benchmark,
+)
 from workers.gpu_worker import GPUWorkerHTTPServer
 
 
@@ -449,6 +458,162 @@ class TestGPUWorkerLocalSDXL(unittest.TestCase):
         qa2 = evaluate_asset_qa(cut2)
         self.assertTrue(qa2["touches_edge"])
         self.assertFalse(qa2["passed"])
+
+    def test_comfyui_latent_mask_inpaint_controlnet_ipadapter_and_verify_existing(self) -> None:
+        # 1. OpenPose skeleton generator produces distinct grounded RGB conditioning maps
+        skel_idle = render_openpose_skeleton((256, 256), action="idle")
+        skel_attack = render_openpose_skeleton((256, 256), action="attack")
+        self.assertNotEqual(skel_idle, skel_attack)
+        skel_im = Image.open(io.BytesIO(skel_attack))
+        self.assertEqual(skel_im.mode, "RGB")
+        self.assertEqual(skel_im.size, (256, 256))
+        # Corners must remain pure black background (no border clipping)
+        self.assertEqual(skel_im.getpixel((0, 0)), (0, 0, 0))
+        self.assertEqual(skel_im.getpixel((255, 255)), (0, 0, 0))
+
+        # 2. ComfyUI workflow inspection for SetLatentNoiseMask, ControlNet, and IP-Adapter
+        captured_prompts: list[dict] = []
+
+        class _AdvancedComfyHandler(_FakeComfyHandler):
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path == "/object_info/ControlNetLoader":
+                    self._json(
+                        {
+                            "ControlNetLoader": {
+                                "input": {
+                                    "required": {
+                                        "control_net_name": [["controlnet-openpose-sdxl-1.0.safetensors"]]
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    return
+                if parsed.path == "/object_info/IPAdapterUnifiedLoader":
+                    self._json({"IPAdapterUnifiedLoader": {"input": {"required": {}}}})
+                    return
+                super().do_GET()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                parsed = urlparse(self.path)
+                if parsed.path == "/upload/image":
+                    self._json({"name": "uploaded.png"})
+                    return
+                if parsed.path == "/prompt":
+                    captured_prompts.append(json.loads(raw.decode("utf-8"))["prompt"])
+                    self._json({"prompt_id": "pid_adv_1"})
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        adv_comfy = ThreadingHTTPServer(("127.0.0.1", 0), _AdvancedComfyHandler)
+        c_port = adv_comfy.server_address[1]
+        threading.Thread(target=adv_comfy.serve_forever, daemon=True).start()
+
+        worker = GPUWorkerHTTPServer(
+            ("127.0.0.1", 0),
+            comfyui_url=f"http://127.0.0.1:{c_port}",
+            local_checkpoint="sd_xl_base_1.0.safetensors",
+        )
+        w_port = worker.server_address[1]
+        threading.Thread(target=worker.serve_forever, daemon=True).start()
+
+        try:
+            orig_png = _make_centered_sprite()
+            # Masked latent inpaint check
+            req_i = Request(
+                f"http://127.0.0.1:{w_port}/generate/inpaint",
+                data=json.dumps(
+                    {
+                        "image_b64": base64.b64encode(orig_png).decode("ascii"),
+                        "mask_box": [20, 20, 44, 44],
+                        "feather_px": 2,
+                        "prompt": "golden dragon crest",
+                        "seed": 55,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req_i, timeout=5) as resp:
+                i_res = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(i_res["inpaint_mode"], "latent_noise_mask_infill")
+            inpaint_wf = captured_prompts[-1]
+            inpaint_classes = {node["class_type"] for node in inpaint_wf.values()}
+            self.assertIn("ImageToMask", inpaint_classes)
+            self.assertIn("SetLatentNoiseMask", inpaint_classes)
+
+            # ControlNet + IP-Adapter pose check
+            req_p = Request(
+                f"http://127.0.0.1:{w_port}/generate/pose",
+                data=json.dumps(
+                    {
+                        "master_image_b64": base64.b64encode(orig_png).decode("ascii"),
+                        "action": "attack",
+                        "prompt": "general",
+                        "seed": 56,
+                        "controlnet_scale": 0.8,
+                        "ip_adapter_scale": 0.65,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req_p, timeout=5) as resp:
+                p_res = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("controlnet_openpose:controlnet-openpose-sdxl-1.0.safetensors", p_res["pose_conditioning"])
+            self.assertIn("ip_adapter:", p_res["identity_adapter"])
+            pose_wf = captured_prompts[-1]
+            pose_classes = {node["class_type"] for node in pose_wf.values()}
+            self.assertIn("ControlNetLoader", pose_classes)
+            self.assertIn("ControlNetApplyAdvanced", pose_classes)
+            self.assertIn("IPAdapterUnifiedLoader", pose_classes)
+            self.assertIn("IPAdapter", pose_classes)
+        finally:
+            worker.shutdown()
+            worker.server_close()
+            adv_comfy.shutdown()
+            adv_comfy.server_close()
+
+        # 3. Verify --verify-existing fail-closed human review binding without re-rendering
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            master_png = _make_centered_sprite(box=(20, 12, 44, 52))
+            pose_png = _make_centered_sprite(box=(10, 14, 54, 52))
+            cases_init = []
+            valid_reviews = {}
+            for st in ("cel_shading", "painterly", "chibi"):
+                (d / f"d4_{st}_full.png").write_bytes(master_png)
+                (d / f"d4_{st}_inpaint.png").write_bytes(master_png)
+                (d / f"d4_{st}_pose.png").write_bytes(pose_png)
+                (d / f"d4_{st}_64px.png").write_bytes(master_png)
+                (d / f"d4_{st}_inpaint_64px.png").write_bytes(master_png)
+                (d / f"d4_{st}_pose_64px.png").write_bytes(pose_png)
+                import hashlib
+
+                m_sha = hashlib.sha256(master_png).hexdigest()
+                p_sha = hashlib.sha256(pose_png).hexdigest()
+                cases_init.append({"style": st, "generation_s": 1.0, "inpaint_s": 1.0, "pose_s": 1.0})
+                valid_reviews[st] = {
+                    "verdict": "approved",
+                    "reviewer": "owner",
+                    "target_cell_px": 64,
+                    "master_preview_sha256": m_sha,
+                    "inpaint_preview_sha256": m_sha,
+                    "pose_preview_sha256": p_sha,
+                }
+            (d / "g0_d4_report.json").write_text(json.dumps({"cases": cases_init}), encoding="utf-8")
+            verified = verify_existing_d4_benchmark(
+                out_dir=d, target_cell_px=64, review_verdicts=valid_reviews
+            )
+            self.assertEqual(verified["g0_gate_verdict"], "PASS")
+            self.assertTrue(verified["g0_gate_passed"])
+
 
 
 if __name__ == "__main__":

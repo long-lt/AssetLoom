@@ -95,6 +95,7 @@ class ProjectCreateRequest(BaseModel):
 
 class AssetImportRequest(BaseModel):
     kind: str = Field(default="concept")
+    character_id: Optional[str] = None
     image_b64: str = Field(..., min_length=16, max_length=MAX_B64_IMAGE_LEN)
     prompt_raw: str = ""
     prompt_sent: str = ""
@@ -108,8 +109,13 @@ class AssetImportRequest(BaseModel):
     feather_px: int = Field(default=0, ge=0, le=128)
 
 
+class ApproveAssetRequest(BaseModel):
+    character_id: Optional[str] = None
+
+
 class JobCreateRequest(BaseModel):
     job_type: str = Field(..., pattern="^(concept|inpaint|pose)$")
+    character_id: Optional[str] = None
     prompt: str = Field(..., min_length=1)
     negative_prompt: str = ""
     style: str = "cel_shading"
@@ -123,6 +129,12 @@ class JobCreateRequest(BaseModel):
     reference_frame_id: Optional[str] = None
     action: Optional[str] = None
     strength: float = Field(default=0.55, ge=0.1, le=0.95)
+    pose_skeleton_b64: Optional[str] = Field(default=None, max_length=MAX_B64_IMAGE_LEN)
+    controlnet_model: Optional[str] = None
+    controlnet_scale: float = Field(default=0.75, ge=0.0, le=2.0)
+    ip_adapter_repo: Optional[str] = None
+    ip_adapter_weight: Optional[str] = None
+    ip_adapter_scale: float = Field(default=0.6, ge=0.0, le=1.5)
     mask_box: Optional[List[int]] = Field(default=None, min_length=4, max_length=4)
     mask_b64: Optional[str] = Field(default=None, max_length=MAX_B64_IMAGE_LEN)
     feather_px: int = Field(default=0, ge=0, le=128)
@@ -150,6 +162,7 @@ class QARequest(BaseModel):
 
 class AtlasPackRequest(BaseModel):
     asset_id: str
+    character_id: Optional[str] = None
     character_name: str = "Hero"
     cell_size: int = Field(default=320, ge=64, le=1024)
     pivot_x: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -281,6 +294,7 @@ def create_app(
                 png_bytes = base64.b64decode(res["image_b64"])
                 asset = store.create_asset_version(
                     project_id=project["project_id"],
+                    character_id=req.character_id,
                     kind="concept",
                     png_bytes=png_bytes,
                     prompt_raw=req.prompt,
@@ -295,6 +309,11 @@ def create_app(
                 master = store.get_asset(req.master_asset_id)
                 if master["project_id"] != project["project_id"] or master["status"] != "approved":
                     raise ValueError("master_asset_id must be an approved asset in the same project")
+                req_cid = req.character_id.strip() if req.character_id else None
+                if req_cid and master.get("character_id") and master["character_id"] != req_cid:
+                    raise ValueError(
+                        f"master_asset_id belongs to character {master['character_id']!r}, not {req_cid!r}"
+                    )
                 master_png = store.read_blob_verified(master["file_hash"])
                 ref_frame_b64: Optional[str] = None
                 if req.reference_frame_id:
@@ -308,6 +327,7 @@ def create_app(
                     {
                         "master_image_b64": base64.b64encode(master_png).decode("ascii"),
                         "reference_frame_b64": ref_frame_b64,
+                        "pose_skeleton_b64": req.pose_skeleton_b64,
                         "action": req.action,
                         "prompt": prompt_sent,
                         "negative_prompt": req.negative_prompt,
@@ -316,11 +336,17 @@ def create_app(
                         "strength": req.strength,
                         "model_id": req.model_id,
                         "steps": req.steps,
+                        "controlnet_model": req.controlnet_model,
+                        "controlnet_scale": req.controlnet_scale,
+                        "ip_adapter_repo": req.ip_adapter_repo,
+                        "ip_adapter_weight": req.ip_adapter_weight,
+                        "ip_adapter_scale": req.ip_adapter_scale,
                     },
                 )
                 pose_png = base64.b64decode(res["image_b64"])
                 asset = store.create_asset_version(
                     project_id=project["project_id"],
+                    character_id=req_cid or master.get("character_id"),
                     kind="pose",
                     png_bytes=pose_png,
                     prompt_raw=req.prompt,
@@ -376,6 +402,7 @@ def create_app(
                     raise RuntimeError("Worker inpaint output modified pixels outside mask + feather_px")
                 asset = store.create_asset_version(
                     project_id=project["project_id"],
+                    character_id=req.character_id or src.get("character_id"),
                     kind="edit",
                     png_bytes=edited_png,
                     prompt_raw=req.prompt,
@@ -419,7 +446,19 @@ def create_app(
         resolved_style = style or (style_from_profile_id(project_id) if project_id else "cel_shading")
         if resolved_style not in SUPPORTED_STYLES:
             raise HTTPException(status_code=400, detail=f"Unsupported style: {resolved_style}")
-        return recommend_models(get_hw(refresh=refresh), style=resolved_style)
+        try:
+            worker_rep = _call_worker_json(
+                f"{worker_url}/recommend?style={resolved_style}",
+                timeout=2.5,
+            )
+            worker_rep["source"] = "gpu_worker"
+            worker_rep["worker_url"] = worker_url
+            return worker_rep
+        except RuntimeError:
+            local_rep = recommend_models(get_hw(refresh=refresh), style=resolved_style)
+            local_rep["source"] = "local_backend"
+            local_rep["worker_url"] = worker_url
+            return local_rep
 
     @app.get("/api/projects")
     def list_projects() -> Dict[str, Any]:
@@ -436,11 +475,19 @@ def create_app(
         return proj
 
     @app.get("/api/projects/{project_id}/assets")
-    def list_assets(project_id: str) -> Dict[str, Any]:
+    def list_assets(
+        project_id: str,
+        character_id: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
         try:
-            return {"project_id": project_id, "assets": store.list_assets(project_id)}
+            return {
+                "project_id": project_id,
+                "assets": store.list_assets(project_id, character_id=character_id),
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/assets/import", status_code=201)
     def import_asset(project_id: str, body: AssetImportRequest) -> Dict[str, Any]:
@@ -449,6 +496,7 @@ def create_app(
             box = tuple(body.mask_box) if body.mask_box and len(body.mask_box) == 4 else None
             asset = store.create_asset_version(
                 project_id=project_id,
+                character_id=body.character_id,
                 kind=body.kind,
                 png_bytes=png_bytes,
                 prompt_raw=body.prompt_raw,
@@ -470,9 +518,12 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/assets/{asset_id}/approve")
-    def approve_asset(asset_id: str) -> Dict[str, Any]:
+    def approve_asset(asset_id: str, body: Optional[ApproveAssetRequest] = None) -> Dict[str, Any]:
         try:
-            approved = store.approve_asset(asset_id)
+            approved = store.approve_asset(
+                asset_id,
+                character_id=body.character_id if body else None,
+            )
             broker.publish("asset_approved", approved)
             return approved
         except KeyError as exc:
@@ -704,6 +755,21 @@ def create_app(
 
     # --- Phase 4-6: Animation Atlas, VFX Overlay, UI 9-Slice ---
 
+    @app.get("/api/projects/{project_id}/packages")
+    def list_studio_packages(
+        project_id: str,
+        package_type: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        try:
+            return {
+                "project_id": project_id,
+                "packages": store.list_studio_packages(project_id, package_type=package_type),
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/projects/{project_id}/atlas", status_code=201)
     def create_atlas(project_id: str, body: AtlasPackRequest) -> Dict[str, Any]:
         try:
@@ -737,11 +803,25 @@ def create_app(
                 fps=proj["fps"],
                 clip_frames=clip_frames,
             )
+            png_url = f"/api/atlases/{res['atlas_id']}/png"
+            manifest_url = f"/api/atlases/{res['atlas_id']}/manifest"
+            pkg = store.record_studio_package(
+                package_id=res["atlas_id"],
+                project_id=project_id,
+                package_type="atlas",
+                character_id=body.character_id or asset.get("character_id"),
+                source_asset_id=body.asset_id,
+                label=f"Atlas · {body.character_name} ({body.cell_size}px)",
+                primary_sha256=res["png_sha256"],
+                urls={"png_url": png_url, "manifest_url": manifest_url},
+                manifest=res["manifest"],
+            )
+            broker.publish("package_created", pkg)
             return {
                 "atlas_id": res["atlas_id"],
                 "png_sha256": res["png_sha256"],
-                "png_url": f"/api/atlases/{res['atlas_id']}/png",
-                "manifest_url": f"/api/atlases/{res['atlas_id']}/manifest",
+                "png_url": png_url,
+                "manifest_url": manifest_url,
                 "manifest": res["manifest"],
             }
         except KeyError as exc:
@@ -776,11 +856,23 @@ def create_app(
                 size=body.size,
                 duration_seconds=body.duration_seconds,
             )
+            png_url = f"/api/vfx/{res['vfx_id']}/png"
+            timing_url = f"/api/vfx/{res['vfx_id']}/timing"
+            pkg = store.record_studio_package(
+                package_id=res["vfx_id"],
+                project_id=project_id,
+                package_type="vfx",
+                label=f"VFX · {body.skill_name} ({body.motif})",
+                primary_sha256=res["png_sha256"],
+                urls={"png_url": png_url, "timing_url": timing_url},
+                manifest=res["timing"],
+            )
+            broker.publish("package_created", pkg)
             return {
                 "vfx_id": res["vfx_id"],
                 "png_sha256": res["png_sha256"],
-                "png_url": f"/api/vfx/{res['vfx_id']}/png",
-                "timing_url": f"/api/vfx/{res['vfx_id']}/timing",
+                "png_url": png_url,
+                "timing_url": timing_url,
                 "timing": res["timing"],
             }
         except KeyError as exc:
@@ -820,11 +912,30 @@ def create_app(
                 bottom=body.bottom,
                 preview_size=(body.preview_width, body.preview_height),
             )
+            source_url = f"/api/nine-slice/{res['slice_id']}/source"
+            preview_url = f"/api/nine-slice/{res['slice_id']}/preview"
+            manifest_url = f"/api/nine-slice/{res['slice_id']}/manifest"
+            pkg = store.record_studio_package(
+                package_id=res["slice_id"],
+                project_id=asset["project_id"],
+                package_type="nine_slice",
+                character_id=asset.get("character_id"),
+                source_asset_id=asset_id,
+                label=f"9-Slice · {asset_id} ({body.left}/{body.right}/{body.top}/{body.bottom})",
+                primary_sha256=res["manifest"]["preview_sha256"],
+                urls={
+                    "preview_url": preview_url,
+                    "source_url": source_url,
+                    "manifest_url": manifest_url,
+                },
+                manifest=res["manifest"],
+            )
+            broker.publish("package_created", pkg)
             return {
                 "slice_id": res["slice_id"],
-                "source_url": f"/api/nine-slice/{res['slice_id']}/source",
-                "preview_url": f"/api/nine-slice/{res['slice_id']}/preview",
-                "manifest_url": f"/api/nine-slice/{res['slice_id']}/manifest",
+                "source_url": source_url,
+                "preview_url": preview_url,
+                "manifest_url": manifest_url,
                 "manifest": res["manifest"],
             }
         except KeyError as exc:
@@ -859,7 +970,12 @@ def create_app(
             proj = store.get_project(project_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        job = store.create_job(project_id, body.job_type, body.model_dump())
+        job = store.create_job(
+            project_id,
+            body.job_type,
+            body.model_dump(),
+            character_id=body.character_id,
+        )
         broker.publish("job_updated", job)
         job_executor.submit(_run_job_background, job["job_id"], proj, body)
         return job

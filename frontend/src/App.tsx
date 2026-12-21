@@ -10,6 +10,7 @@ import {
   ModelRec,
   ProductionPlan,
   ProjectProfile,
+  StudioPackageRecord,
 } from "./api";
 import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
@@ -29,9 +30,12 @@ export default function App() {
   const [assets, setAssets] = useState<AssetVersion[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
+  const [packagesList, setPackagesList] = useState<StudioPackageRecord[]>([]);
   const [characters, setCharacters] = useState<CharacterBible[]>([]);
   const [plan, setPlan] = useState<ProductionPlan | null>(null);
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
+  const [activeCharacterId, setActiveCharacterId] = useState<string>("VN-029");
+  const [filterByCharacter, setFilterByCharacter] = useState<boolean>(false);
   const [assetFilter, setAssetFilter] = useState<"all" | "draft" | "approved">("all");
   const [poseAction, setPoseAction] = useState("attack");
 
@@ -63,10 +67,11 @@ export default function App() {
   async function refreshProjectData(projectId: string) {
     if (!projectId) return;
     const refreshRequestId = ++refreshRequestIdRef.current;
-    const [aRes, jRes, eRes, cRes, pRes] = await Promise.all([
+    const [aRes, jRes, eRes, pkgRes, cRes, pRes] = await Promise.all([
       api.listAssets(projectId),
       api.listJobs(projectId),
       api.listExports(projectId),
+      api.listPackages(projectId),
       api.listCharacters(projectId),
       api.getPlan(projectId),
     ]);
@@ -81,6 +86,7 @@ export default function App() {
     setAssets(aRes.assets);
     setJobs(jRes.jobs);
     setExportsList(eRes.exports);
+    setPackagesList(pkgRes.packages);
     setCharacters(cRes.characters);
     setPlan(pRes);
     const curSel = selectedAssetIdRef.current;
@@ -130,6 +136,7 @@ export default function App() {
     es.addEventListener("asset_created", reloadOnEvent);
     es.addEventListener("asset_approved", reloadOnEvent);
     es.addEventListener("asset_exported", reloadOnEvent);
+    es.addEventListener("package_created", reloadOnEvent);
     return () => {
       window.clearInterval(healthTimer);
       es.close();
@@ -177,6 +184,7 @@ export default function App() {
         const b64 = String(reader.result || "").split(",")[1];
         const created = await api.importAsset(activeProjectId, {
           kind: "concept",
+          character_id: activeCharacterId.trim() || undefined,
           image_b64: b64,
           prompt_raw: file.name,
           seed,
@@ -196,19 +204,37 @@ export default function App() {
   async function handleSubmitJob(jobType: "concept" | "inpaint" | "pose") {
     if (!activeProjectId) return;
     try {
+      const targetCid = activeCharacterId.trim();
       const payload: Record<string, unknown> = {
         job_type: jobType,
+        character_id: targetCid || undefined,
         prompt,
         style: hwStyle,
         seed,
         model_id: selectedModelId || undefined,
       };
       if (jobType === "pose") {
+        const bibleMasterId = targetCid
+          ? characters.find((c) => c.character_id === targetCid)?.master_asset_id ?? null
+          : null;
+        const matchingApproved = assets.filter(
+          (a) =>
+            a.status === "approved" &&
+            (!targetCid || a.character_id === targetCid || (!a.character_id && a.asset_id === bibleMasterId))
+        );
         const master =
-          selectedAsset?.status === "approved"
+          selectedAsset?.status === "approved" &&
+          (!targetCid || !selectedAsset.character_id || selectedAsset.character_id === targetCid)
             ? selectedAsset
-            : assets.find((a) => a.status === "approved");
-        if (!master) throw new Error("Cần khóa ít nhất một Character Master (Approved) trước khi tạo Pose.");
+            : (bibleMasterId ? matchingApproved.find((a) => a.asset_id === bibleMasterId) : undefined) ??
+              matchingApproved[matchingApproved.length - 1];
+        if (!master) {
+          throw new Error(
+            targetCid
+              ? `Chưa có Character Master (Approved) cho nhân vật ${targetCid}. Hãy duyệt Master cho ${targetCid} trước.`
+              : "Cần khóa ít nhất một Character Master (Approved) trước khi tạo Pose."
+          );
+        }
         payload.master_asset_id = master.asset_id;
         payload.action = poseAction;
       } else if (jobType === "inpaint") {
@@ -231,10 +257,15 @@ export default function App() {
 
   async function handleApprove(assetId: string) {
     try {
-      const approved = await api.approveAsset(assetId);
+      const targetAsset = assets.find((a) => a.asset_id === assetId);
+      const cid = targetAsset?.character_id || activeCharacterId.trim() || undefined;
+      const approved = await api.approveAsset(assetId, cid);
       await refreshProjectData(activeProjectId);
       setSelectedAssetId(approved.asset_id);
-      setNotice({ kind: "info", text: `Đã khóa Mẫu Chuẩn (master_rev=${approved.master_rev}).` });
+      setNotice({
+        kind: "info",
+        text: `Đã khóa Mẫu Chuẩn${approved.character_id ? ` [${approved.character_id}]` : ""} (master_rev=${approved.master_rev}).`,
+      });
     } catch (err) {
       setNotice({ kind: "error", text: (err as Error).message });
     }
@@ -450,6 +481,23 @@ export default function App() {
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="flex items-center gap-1.5 text-slate-400">
+                    Mã NV
+                    <input
+                      value={activeCharacterId}
+                      onChange={(e) => setActiveCharacterId(e.target.value)}
+                      placeholder="vd: VN-029"
+                      list="character-bible-ids"
+                      className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                    />
+                    <datalist id="character-bible-ids">
+                      {characters.map((c) => (
+                        <option key={c.character_id} value={c.character_id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </datalist>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-slate-400">
                     Seed
                     <input
                       type="number"
@@ -509,7 +557,20 @@ export default function App() {
                 <h2 className="text-sm font-semibold text-slate-100">
                   Asset Versions &amp; Hàng đợi duyệt ({assets.length})
                 </h2>
-                <div className="flex gap-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  {activeCharacterId.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterByCharacter((v) => !v)}
+                      className={`rounded px-2 py-0.5 font-mono font-medium ${
+                        filterByCharacter
+                          ? "bg-emerald-600 text-white"
+                          : "bg-slate-800 text-emerald-300 hover:bg-slate-700"
+                      }`}
+                    >
+                      NV: {activeCharacterId.trim()}
+                    </button>
+                  )}
                   {(
                     [
                       ["all", `Tất cả (${assets.length})`],
@@ -533,11 +594,15 @@ export default function App() {
                 </div>
               </div>
               <div className="mt-2 max-h-56 space-y-2 overflow-y-auto text-xs">
-                {assets.filter((a) => assetFilter === "all" || a.status === assetFilter).length === 0 && (
+                {assets
+                  .filter((a) => assetFilter === "all" || a.status === assetFilter)
+                  .filter((a) => !filterByCharacter || !activeCharacterId.trim() || a.character_id === activeCharacterId.trim())
+                  .length === 0 && (
                   <p className="text-slate-500">Không có asset nào trong mục này.</p>
                 )}
                 {assets
                   .filter((a) => assetFilter === "all" || a.status === assetFilter)
+                  .filter((a) => !filterByCharacter || !activeCharacterId.trim() || a.character_id === activeCharacterId.trim())
                   .map((a) => (
                   <div
                     key={a.asset_id}
@@ -558,6 +623,11 @@ export default function App() {
                       >
                         {a.status}
                       </span>
+                      {a.character_id && (
+                        <span className="mr-1.5 rounded bg-indigo-950 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                          {a.character_id}
+                        </span>
+                      )}
                       <span className="font-mono text-slate-200">{a.asset_id}</span>
                       <span className="ml-2 text-slate-400">
                         {a.kind} · {a.width}×{a.height}
@@ -636,16 +706,22 @@ export default function App() {
 
         <PhaseToolsPanel
           projectId={activeProjectId}
+          activeCharacterId={activeCharacterId}
           selectedAsset={selectedAsset}
           assets={assets}
           exportsList={exportsList}
+          packagesList={packagesList}
           characters={characters}
           plan={plan}
           maskSel={maskSel}
           featherPx={featherPx}
-          onApplyCharacterPrompt={(canonicalPrompt) => {
+          onApplyCharacter={(characterId, canonicalPrompt) => {
+            setActiveCharacterId(characterId);
             setPrompt(canonicalPrompt);
-            setNotice({ kind: "info", text: "Đã nạp canonical prompt từ Character Bible vào ô sinh ảnh." });
+            setNotice({
+              kind: "info",
+              text: `Đã nạp nhân vật ${characterId} và canonical prompt từ Character Bible.`,
+            });
           }}
           onRefresh={() => refreshProjectData(activeProjectId).catch(() => {})}
           onNotify={(kind, text) => setNotice({ kind, text })}

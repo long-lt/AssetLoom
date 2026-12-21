@@ -6,33 +6,38 @@ import {
   ExportRecord,
   ProductionPlan,
   QAReport,
+  StudioPackageRecord,
 } from "../api";
 import type { MaskSelection } from "./MaskCanvas";
 
 interface Props {
   projectId: string;
+  activeCharacterId: string;
   selectedAsset: AssetVersion | null;
   assets: AssetVersion[];
   exportsList: ExportRecord[];
+  packagesList: StudioPackageRecord[];
   characters: CharacterBible[];
   plan: ProductionPlan | null;
   maskSel: MaskSelection;
   featherPx: number;
-  onApplyCharacterPrompt: (canonicalPrompt: string) => void;
+  onApplyCharacter: (characterId: string, canonicalPrompt: string) => void;
   onRefresh: () => void;
   onNotify: (kind: "info" | "error", text: string) => void;
 }
 
 export function PhaseToolsPanel({
   projectId,
+  activeCharacterId,
   selectedAsset,
   assets,
   exportsList,
+  packagesList,
   characters,
   plan,
   maskSel,
   featherPx,
-  onApplyCharacterPrompt,
+  onApplyCharacter,
   onRefresh,
   onNotify,
 }: Props) {
@@ -99,9 +104,17 @@ export function PhaseToolsPanel({
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      const master = selectedAsset?.status === "approved" ? selectedAsset.asset_id : approvedAssets[0]?.asset_id;
+      const cid = charId.trim();
+      const matchingApproved = approvedAssets.filter(
+        (a) => !a.character_id || a.character_id === cid
+      );
+      const master =
+        selectedAsset?.status === "approved" &&
+        (!selectedAsset.character_id || selectedAsset.character_id === cid)
+          ? selectedAsset.asset_id
+          : matchingApproved[matchingApproved.length - 1]?.asset_id;
       await api.upsertCharacter(projectId, {
-        character_id: charId.trim(),
+        character_id: cid,
         name: charName.trim(),
         canonical_prompt: charPrompt.trim(),
         locked_palette: palette,
@@ -121,10 +134,12 @@ export function PhaseToolsPanel({
       const hasCustomClips = Object.values(atlasClips).some((ids) => ids.length > 0);
       const res = await api.packAtlas(projectId, {
         asset_id: selectedAsset.asset_id,
-        character_name: charName || selectedAsset.asset_id,
+        character_id: selectedAsset.character_id || activeCharacterId.trim() || undefined,
+        character_name: charName || selectedAsset.character_id || selectedAsset.asset_id,
         cell_size: 320,
         clip_asset_ids: hasCustomClips ? atlasClips : undefined,
       });
+      onRefresh();
       setPhaseOutput(JSON.stringify(res.manifest, null, 2));
       setPhaseLinks([
         { label: `Tải Atlas PNG (${res.atlas_id})`, url: res.png_url },
@@ -143,6 +158,7 @@ export function PhaseToolsPanel({
         skill_name: vfxSkill,
         motif: vfxMotif,
       });
+      onRefresh();
       setPhaseOutput(JSON.stringify(res.timing, null, 2));
       setPhaseLinks([
         { label: `Tải VFX PNG (${res.vfx_id})`, url: res.png_url },
@@ -195,6 +211,7 @@ export function PhaseToolsPanel({
         top: sliceTop,
         bottom: sliceBottom,
       });
+      onRefresh();
       setPhaseOutput(JSON.stringify(res.manifest, null, 2));
       setPhaseLinks([
         { label: `Tải 9-Slice Preview PNG (${res.slice_id})`, url: res.preview_url },
@@ -295,7 +312,7 @@ export function PhaseToolsPanel({
                       setCharPrompt(c.canonical_prompt);
                       setPaletteText(c.locked_palette.join(","));
                       setTurnaroundIds(c.turnaround_asset_ids);
-                      onApplyCharacterPrompt(c.canonical_prompt);
+                      onApplyCharacter(c.character_id, c.canonical_prompt);
                     }}
                     className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700"
                   >
@@ -547,6 +564,46 @@ export function PhaseToolsPanel({
                   <a href={ex.manifest_url} className="text-sky-400 underline">
                     Tải Manifest JSON
                   </a>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {packagesList.length > 0 && (
+          <div className="mt-3 space-y-1.5">
+            <div className="font-semibold text-slate-300">
+              Gói Studio Phase 4–6 đã lưu trong DB ({packagesList.length}):
+            </div>
+            {packagesList.map((pkg) => (
+              <div
+                key={pkg.package_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px]"
+              >
+                <span>
+                  <span className="mr-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-indigo-300">
+                    {pkg.package_type}
+                  </span>
+                  {pkg.character_id && (
+                    <span className="mr-1.5 rounded bg-emerald-950 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                      {pkg.character_id}
+                    </span>
+                  )}
+                  {pkg.label} · SHA-256: {pkg.primary_sha256.slice(0, 12)}...
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(pkg.urls).map(([k, url]) => (
+                    <a key={k} href={url} className="text-emerald-400 underline hover:text-emerald-300">
+                      {k.replace("_url", "").toUpperCase()}
+                    </a>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setPhaseOutput(JSON.stringify(pkg.manifest, null, 2))}
+                    className="text-sky-400 underline hover:text-sky-300"
+                  >
+                    Xem JSON
+                  </button>
                 </div>
               </div>
             ))}

@@ -182,6 +182,10 @@ class TestPhase1FastAPIApp(unittest.TestCase):
                 self.assertEqual(h.status_code, 200)
                 self.assertTrue(h.json()["gpu_worker"]["reachable"])
 
+                hw_rec = client.get("/api/hardware-recommendation?style=painterly")
+                self.assertEqual(hw_rec.status_code, 200)
+                self.assertEqual(hw_rec.json()["source"], "gpu_worker")
+
                 # Non-loopback Origin rejected on write
                 bad = client.post(
                     "/api/projects",

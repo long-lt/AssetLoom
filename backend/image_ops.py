@@ -384,3 +384,185 @@ def cutout_solid_background(
     buf = io.BytesIO()
     Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
     return buf.getvalue()
+
+
+# COCO-18 style limb colors for deterministic OpenPose conditioning maps
+_OPENPOSE_LIMB_COLORS = (
+    (255, 0, 0),
+    (255, 85, 0),
+    (255, 170, 0),
+    (255, 255, 0),
+    (170, 255, 0),
+    (85, 255, 0),
+    (0, 255, 0),
+    (0, 255, 85),
+    (0, 255, 170),
+    (0, 255, 255),
+    (0, 170, 255),
+    (0, 85, 255),
+    (0, 0, 255),
+    (85, 0, 255),
+)
+
+
+def render_openpose_skeleton(
+    size: Tuple[int, int],
+    action: str = "idle",
+    pivot: Tuple[float, float] = (0.5, 0.90),
+) -> bytes:
+    """Render a deterministic COCO-style OpenPose RGB stick-figure PNG for ControlNet pose conditioning.
+
+    Grounded relative to `pivot` with safe margins on all four sides so generated
+    characters remain full-body and away from canvas borders.
+    """
+    w, h = size
+    if w < 16 or h < 16:
+        raise ValueError(f"Invalid skeleton canvas size: {size}")
+    act = action.lower().strip()
+    ax = float(w) * float(pivot[0])
+    foot_y = min(float(h) * 0.90, float(h) * float(pivot[1]))
+    fig_h = float(h) * 0.64
+
+    # Normalized joint offsets (dx_frac_of_fig_h, dy_up_frac_of_fig_h_from_foot)
+    if act in {"attack", "slash"}:
+        joints = {
+            "nose": (0.08, 0.92),
+            "neck": (0.05, 0.80),
+            "r_shoulder": (-0.06, 0.78),
+            "r_elbow": (0.12, 0.86),
+            "r_wrist": (0.28, 0.96),
+            "l_shoulder": (0.14, 0.77),
+            "l_elbow": (0.24, 0.66),
+            "l_wrist": (0.32, 0.60),
+            "r_hip": (-0.04, 0.46),
+            "r_knee": (-0.14, 0.24),
+            "r_ankle": (-0.22, 0.0),
+            "l_hip": (0.08, 0.46),
+            "l_knee": (0.18, 0.24),
+            "l_ankle": (0.22, 0.0),
+        }
+    elif act in {"skill", "cast"}:
+        joints = {
+            "nose": (0.0, 0.96),
+            "neck": (0.0, 0.83),
+            "r_shoulder": (-0.12, 0.81),
+            "r_elbow": (-0.22, 0.92),
+            "r_wrist": (-0.18, 1.04),
+            "l_shoulder": (0.12, 0.81),
+            "l_elbow": (0.22, 0.92),
+            "l_wrist": (0.18, 1.04),
+            "r_hip": (-0.07, 0.48),
+            "r_knee": (-0.10, 0.25),
+            "r_ankle": (-0.12, 0.0),
+            "l_hip": (0.07, 0.48),
+            "l_knee": (0.10, 0.25),
+            "l_ankle": (0.12, 0.0),
+        }
+    elif act in {"hit", "hurt", "stagger"}:
+        joints = {
+            "nose": (-0.10, 0.88),
+            "neck": (-0.07, 0.76),
+            "r_shoulder": (-0.18, 0.74),
+            "r_elbow": (-0.24, 0.62),
+            "r_wrist": (-0.18, 0.54),
+            "l_shoulder": (0.04, 0.75),
+            "l_elbow": (0.14, 0.68),
+            "l_wrist": (0.20, 0.74),
+            "r_hip": (-0.04, 0.45),
+            "r_knee": (-0.12, 0.23),
+            "r_ankle": (-0.16, 0.0),
+            "l_hip": (0.06, 0.45),
+            "l_knee": (0.10, 0.24),
+            "l_ankle": (0.14, 0.0),
+        }
+    elif act == "victory":
+        joints = {
+            "nose": (0.0, 0.96),
+            "neck": (0.0, 0.84),
+            "r_shoulder": (-0.11, 0.82),
+            "r_elbow": (-0.16, 0.96),
+            "r_wrist": (-0.14, 1.08),
+            "l_shoulder": (0.11, 0.82),
+            "l_elbow": (0.15, 0.68),
+            "l_wrist": (0.12, 0.56),
+            "r_hip": (-0.06, 0.49),
+            "r_knee": (-0.08, 0.25),
+            "r_ankle": (-0.09, 0.0),
+            "l_hip": (0.06, 0.49),
+            "l_knee": (0.08, 0.25),
+            "l_ankle": (0.09, 0.0),
+        }
+    elif act == "death":
+        joints = {
+            "nose": (-0.14, 0.58),
+            "neck": (-0.08, 0.48),
+            "r_shoulder": (-0.16, 0.46),
+            "r_elbow": (-0.22, 0.30),
+            "r_wrist": (-0.24, 0.14),
+            "l_shoulder": (0.0, 0.46),
+            "l_elbow": (0.08, 0.32),
+            "l_wrist": (0.12, 0.16),
+            "r_hip": (0.02, 0.24),
+            "r_knee": (-0.06, 0.08),
+            "r_ankle": (-0.16, 0.0),
+            "l_hip": (0.10, 0.24),
+            "l_knee": (0.18, 0.10),
+            "l_ankle": (0.10, 0.0),
+        }
+    else:  # idle / default
+        joints = {
+            "nose": (0.0, 0.95),
+            "neck": (0.0, 0.83),
+            "r_shoulder": (-0.11, 0.81),
+            "r_elbow": (-0.14, 0.65),
+            "r_wrist": (-0.12, 0.50),
+            "l_shoulder": (0.11, 0.81),
+            "l_elbow": (0.14, 0.65),
+            "l_wrist": (0.12, 0.50),
+            "r_hip": (-0.06, 0.48),
+            "r_knee": (-0.07, 0.24),
+            "r_ankle": (-0.08, 0.0),
+            "l_hip": (0.06, 0.48),
+            "l_knee": (0.07, 0.24),
+            "l_ankle": (0.08, 0.0),
+        }
+
+    margin = max(4.0, min(w, h) * 0.06)
+    coords: Dict[str, Tuple[int, int]] = {}
+    for name, (dx, dy_up) in joints.items():
+        px = int(round(np.clip(ax + dx * fig_h, margin, w - margin)))
+        py = int(round(np.clip(foot_y - dy_up * fig_h, margin, h - margin)))
+        coords[name] = (px, py)
+
+    limbs = [
+        ("neck", "nose"),
+        ("neck", "r_shoulder"),
+        ("r_shoulder", "r_elbow"),
+        ("r_elbow", "r_wrist"),
+        ("neck", "l_shoulder"),
+        ("l_shoulder", "l_elbow"),
+        ("l_elbow", "l_wrist"),
+        ("neck", "r_hip"),
+        ("r_hip", "r_knee"),
+        ("r_knee", "r_ankle"),
+        ("neck", "l_hip"),
+        ("l_hip", "l_knee"),
+        ("l_knee", "l_ankle"),
+        ("r_hip", "l_hip"),
+    ]
+
+    canvas = Image.new("RGB", (w, h), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    limb_w = max(2, min(w, h) // 85)
+    joint_r = max(2, limb_w)
+    for idx, (a_name, b_name) in enumerate(limbs):
+        color = _OPENPOSE_LIMB_COLORS[idx % len(_OPENPOSE_LIMB_COLORS)]
+        draw.line([coords[a_name], coords[b_name]], fill=color, width=limb_w)
+    for idx, pt in enumerate(coords.values()):
+        color = _OPENPOSE_LIMB_COLORS[idx % len(_OPENPOSE_LIMB_COLORS)]
+        draw.ellipse((pt[0] - joint_r, pt[1] - joint_r, pt[0] + joint_r, pt[1] + joint_r), fill=color)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue()
+
