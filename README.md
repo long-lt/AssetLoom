@@ -112,6 +112,16 @@ $env:HF_HUB_DISABLE_IMPLICIT_TOKEN = "1"
 & $p .\workers\gpu_worker.py --host 127.0.0.1 --port 18770
 ```
 
+## CI, Phạm vi Coverage & Windows UTF-8
+
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**:
+  - **Backend (`backend-tests-coverage`)**: Chạy toàn bộ `unittest` với `.coveragerc` (`relative_files = True`), xuất báo cáo XML (`artifacts/backend-coverage.xml` với `<source>.</source>`) và HTML. **Phạm vi coverage Backend** bao gồm `backend/`, `prototype/`, `workers/gpu_worker.py` và `workers/benchmark_d4_pilot.py`; loại trừ `tests/*` và các script pilot lẻ theo dự án trong `workers/pilots/*`. Các nhánh suy luận CUDA trực tiếp (`torch`/`diffusers`) được kiểm chứng trên máy GPU cục bộ thay vì CPU runner.
+  - **Frontend (`frontend-tests-build`)**: Chạy regression tests kèm `--experimental-test-coverage`, chuẩn hóa toàn bộ dòng `SF:` trong `artifacts/frontend-coverage.lcov` sang đường dẫn tương đối theo repo (`SF:frontend/...`), và kiểm tra build `tsc -b && vite build`. **Phạm vi coverage Frontend** hiện đo logic trạng thái thuần (`frontend/src/uiState.ts` và `frontend/tests/`).
+  - **Windows Smoke (`windows-bootstrap-smoke`)**: Chạy `assetloom.cmd -SmokeOnly` 2 lượt liên tiếp trên thư mục tạm & cổng tạm (`19770/19780/15173`) để xác nhận bootstrap, tái sử dụng `.venv`/`node_modules`/DB và không tự tải model.
+- **Chuẩn UTF-8 trên Windows**:
+  - PowerShell 5.1 và Python trên Windows có thể mặc định dùng bảng mã ANSI/OEM cũ nếu không bật chế độ UTF-8.
+  - `scripts/assetloom-win.ps1` và CI Windows đặt sẵn `PYTHONUTF8=1` và `PYTHONIOENCODING=utf-8`; toàn bộ manifest JSON được đọc/ghi rõ ràng với `encoding="utf-8"`, còn provenance nhúng trong ảnh PNG dùng chuẩn chunk **`iTXt` (UTF-8)** giúp ký tự tiếng Việt có dấu đi qua vòng lặp xuất–đọc nguyên vẹn trên Windows, macOS và Linux.
+
 ## Tài liệu tham chiếu
 
 - Đặc tả kỹ thuật: [`docs/SPEC_V3.md`](docs/SPEC_V3.md)

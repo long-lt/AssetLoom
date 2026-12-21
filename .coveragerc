@@ -1,0 +1,14 @@
+[run]
+relative_files = True
+source =
+    backend
+    prototype
+    workers/gpu_worker.py
+    workers/benchmark_d4_pilot.py
+omit =
+    tests/*
+    workers/pilots/*
+
+[report]
+show_missing = True
+skip_empty = True

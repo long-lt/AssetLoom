@@ -25,9 +25,10 @@ jobs:
       - name: Run Python unit & integration tests with coverage
         run: |
           mkdir -p artifacts
-          coverage run --source=backend,prototype,workers/gpu_worker,workers/benchmark_d4_pilot -m unittest discover -s tests -v
+          coverage run --rcfile=.coveragerc -m unittest discover -s tests -v
           coverage report -m
           coverage xml -o artifacts/backend-coverage.xml
+          python -c "import pathlib, re; p = pathlib.Path('artifacts/backend-coverage.xml'); p.write_text(re.sub(r'<source>.*?</source>', '<source>.</source>', p.read_text(encoding='utf-8')), encoding='utf-8')"
           coverage html -d artifacts/backend-coverage-html
       - name: Upload backend coverage artifact
         if: always()
@@ -56,6 +57,7 @@ jobs:
         run: |
           mkdir -p ../artifacts
           node --experimental-strip-types --disable-warning=ExperimentalWarning --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=../artifacts/frontend-coverage.lcov --test-reporter=spec --test-reporter-destination=stdout tests/ui_state_regression.test.ts
+          node -e "const fs=require('fs'), path=require('path'); const root=path.resolve('..'); const f=path.join(root,'artifacts','frontend-coverage.lcov'); const out=fs.readFileSync(f,'utf8').split(/\r?\n/).map(line=>{ if(!line.startsWith('SF:')) return line; const raw=line.slice(3).trim(); const rel=path.isAbsolute(raw)?path.relative(root,raw):raw; return 'SF:'+rel.split(path.sep).join('/'); }).join('\n'); fs.writeFileSync(f,out,'utf8');"
       - name: Build TypeScript & Vite production bundle
         working-directory: frontend
         run: npm run build
@@ -81,6 +83,9 @@ jobs:
           node-version: "22"
       - name: Run one-command Windows bootstrap & safe rerun smoke
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
           $smokeData = Join-Path $env:RUNNER_TEMP "assetloom-ci-smoke"
           .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
