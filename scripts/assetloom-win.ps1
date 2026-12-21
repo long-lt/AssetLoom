@@ -121,8 +121,17 @@ function Invoke-Checked {
 }
 
 function Get-FileSha256 {
-    param([string]$Path)
-    return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $resolvedPath = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($resolvedPath)
+    try {
+        $hashBytes = $sha256.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha256.Dispose()
+    }
 }
 
 function Wait-HttpOk {
