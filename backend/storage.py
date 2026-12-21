@@ -718,10 +718,10 @@ class AssetLoomStore:
         manifest_path = out_dir / f"{asset['asset_id']}.manifest.json"
 
         gen_params = asset.get("generation_params") or {}
-        provenance = {
+        raw_provenance = {
             "prompt_raw": asset["prompt_raw"],
             "prompt_sent": asset["prompt_sent"],
-            "negative_prompt": gen_params.get("negative_prompt", ""),
+            "negative_prompt": str(gen_params.get("negative_prompt", "")),
             "seed": asset["seed"],
             "provider": asset["provider"],
             "model": asset["model"],
@@ -750,40 +750,43 @@ class AssetLoomStore:
                 "master_rev": asset["master_rev"],
                 "master_sha256": asset["master_sha256"],
                 "pivot": {"x": pivot[0], "y": pivot[1]},
-                "provenance": provenance,
+                "provenance": raw_provenance,
             },
         )
+        safe_provenance = replay_meta["provenance"]
         embedded_png = embed_png_metadata(raw, replay_meta)
         rgba_bytes = embedded_png
         png_sha = sha256_bytes(rgba_bytes)
 
-        manifest: Dict[str, Any] = {
-            "schema": "assetloom-export-v1",
-            "provenance_schema": PROVENANCE_SCHEMA_V2,
-            "export_id": export_id,
-            "project_id": asset["project_id"],
-            "character_id": asset.get("character_id"),
-            "asset_id": asset["asset_id"],
-            "kind": asset["kind"],
-            "status": asset["status"],
-            "master_rev": asset["master_rev"],
-            "master_sha256": asset["master_sha256"],
-            "width": im.width,
-            "height": im.height,
-            "mode": "RGBA",
-            "pivot": {"x": pivot[0], "y": pivot[1]},
-            "file": png_path.name,
-            "file_hash": png_sha,
-            "provenance": sanitize_provenance_data(provenance),
-            "replay": {
-                "reproducibility": replay_meta["reproducibility"],
-                "effective_prompts": replay_meta["effective_prompts"],
-                "generation": replay_meta["generation"],
-                "model": replay_meta["model"],
-                "workflow_version": replay_meta["workflow_version"],
-            },
-            "exported_at": utc_now(),
-        }
+        manifest: Dict[str, Any] = sanitize_provenance_data(
+            {
+                "schema": "assetloom-export-v1",
+                "provenance_schema": PROVENANCE_SCHEMA_V2,
+                "export_id": export_id,
+                "project_id": asset["project_id"],
+                "character_id": asset.get("character_id"),
+                "asset_id": asset["asset_id"],
+                "kind": asset["kind"],
+                "status": asset["status"],
+                "master_rev": asset["master_rev"],
+                "master_sha256": asset["master_sha256"],
+                "width": im.width,
+                "height": im.height,
+                "mode": "RGBA",
+                "pivot": {"x": pivot[0], "y": pivot[1]},
+                "file": png_path.name,
+                "file_hash": png_sha,
+                "provenance": safe_provenance,
+                "replay": {
+                    "reproducibility": replay_meta["reproducibility"],
+                    "effective_prompts": replay_meta["effective_prompts"],
+                    "generation": replay_meta["generation"],
+                    "model": replay_meta["model"],
+                    "workflow_version": replay_meta["workflow_version"],
+                },
+                "exported_at": utc_now(),
+            }
+        )
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         manifest_sha = sha256_bytes(manifest_bytes)
 

@@ -204,6 +204,102 @@ class TestPngProvenanceV2(unittest.TestCase):
         self.assertNotIn("auth_token", parsed)
         self.assertNotIn("api_key", parsed)
 
+    def test_package_export_manifest_and_png_share_safe_provenance_with_vietnamese(self) -> None:
+        from backend.phase4_6 import pack_animation_atlas
+
+        vn_title = "Lý Thường Kiệt — Nam Quốc Sơn Hà, áo lục giáp đồng"
+        vn_neg = "mờ nhòe, mất chân"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AssetLoomStore(Path(tmp))
+            store.create_project(
+                project_id="svhk_safe_exp",
+                name="Sử Việt: Hào Kiệt",
+                style_guide_id="SVHK_2D_MOBILE_V1",
+            )
+            draft = store.create_asset_version(
+                project_id="svhk_safe_exp",
+                character_id="VN-029",
+                kind="concept",
+                png_bytes=_make_rgba_png((128, 128)),
+                prompt_raw=(
+                    f"{vn_title} ref C:\\Users\\alice\\private\\ltk.png "
+                    "Bearer fake_secret_tok_98765 hf_FakeSecretToken123456"
+                ),
+                prompt_sent=(
+                    f"{vn_title}, painterly /home/bob/secrets/ref.png "
+                    "token=leak_token_abc api_key=sk-fake1234567890abcdef"
+                ),
+                seed=777,
+                provider="comfyui_cuda",
+                model=r"D:\PrivateModels\checkpoints\sd_xl_base_1.0.safetensors",
+                generation_params={
+                    "negative_prompt": f"{vn_neg} file:///C:/Users/alice/neg.png",
+                    "sampler": "euler",
+                    "scheduler": "normal",
+                    "steps": 25,
+                    "cfg": 5.5,
+                    "precision": "fp16",
+                    "workflow_version": "comfyui_concept_v1",
+                    "auth_token": "MUST_BE_STRIPPED",
+                },
+            )
+            approved = store.approve_asset(draft["asset_id"])
+            exported = store.export_approved_asset(approved["asset_id"])
+
+            png_bytes = exported.png_path.read_bytes()
+            manifest_text = exported.manifest_path.read_text(encoding="utf-8")
+            manifest_json = json.loads(manifest_text)
+            png_prov = read_png_provenance(png_bytes)
+            assert png_prov is not None
+
+            # Manifest JSON and PNG must share identical sanitized provenance & replay fields
+            self.assertEqual(manifest_json["provenance_schema"], PROVENANCE_SCHEMA_V2)
+            self.assertEqual(manifest_json["provenance"], png_prov["provenance"])
+            self.assertEqual(manifest_json["replay"]["effective_prompts"], png_prov["effective_prompts"])
+            self.assertEqual(manifest_json["replay"]["generation"], png_prov["generation"])
+            self.assertEqual(manifest_json["replay"]["model"], png_prov["model"])
+            self.assertEqual(manifest_json["replay"]["workflow_version"], png_prov["workflow_version"])
+
+            # Valid Vietnamese text survives round-trip in BOTH PNG and manifest JSON
+            self.assertIn(vn_title, manifest_json["provenance"]["prompt_raw"])
+            self.assertIn(vn_title, png_prov["effective_prompts"]["prompt_raw"])
+            self.assertIn(vn_neg, manifest_json["replay"]["effective_prompts"]["negative_prompt"])
+            self.assertEqual(manifest_json["replay"]["model"]["id"], "sd_xl_base_1.0.safetensors")
+
+            # Fake sensitive values must NOT leak into either PNG or manifest JSON
+            for forbidden in (
+                "fake_secret_tok_98765",
+                "hf_FakeSecretToken123456",
+                "leak_token_abc",
+                "sk-fake1234567890abcdef",
+                "MUST_BE_STRIPPED",
+                "Users\\alice",
+                "Users/alice",
+                "/home/bob",
+                "PrivateModels",
+                "file://",
+            ):
+                self.assertNotIn(forbidden, manifest_text)
+                self.assertNotIn(forbidden.encode("utf-8"), png_bytes)
+
+            # Atlas package export also sanitizes both PNG and JSON while preserving Vietnamese
+            atlas = pack_animation_atlas(
+                out_dir=Path(tmp) / "atlases",
+                project_id="svhk_safe_exp",
+                character_name=f"{vn_title} Bearer fake_atlas_tok_111 C:\\Users\\alice\\atlas.png",
+                base_png=_make_rgba_png((128, 128)),
+                cell_size=128,
+            )
+            atlas_png_bytes = Path(atlas["png_path"]).read_bytes()
+            atlas_json_text = Path(atlas["manifest_path"]).read_text(encoding="utf-8")
+            atlas_prov = read_png_metadata(atlas_png_bytes)
+            assert atlas_prov is not None
+            self.assertEqual(atlas["manifest"]["character_name"], atlas_prov["character_name"])
+            self.assertIn(vn_title, atlas["manifest"]["character_name"])
+            for forbidden in ("fake_atlas_tok_111", "Users\\alice", "Users/alice"):
+                self.assertNotIn(forbidden, atlas_json_text)
+                self.assertNotIn(forbidden.encode("utf-8"), atlas_png_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

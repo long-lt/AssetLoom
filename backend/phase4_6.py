@@ -15,7 +15,7 @@ import uuid
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from backend.image_ops import PROVENANCE_SCHEMA_V2, embed_png_metadata
+from backend.image_ops import PROVENANCE_SCHEMA_V2, embed_png_metadata, sanitize_provenance_data
 
 
 DEFAULT_CODE_ANIM_PLANS: Dict[str, Tuple[int, bool, List[Tuple[int, float, float]]]] = {
@@ -176,8 +176,7 @@ def pack_animation_atlas(
 
     raw_buf = io.BytesIO()
     atlas.save(raw_buf, format="PNG")
-    png_bytes = embed_png_metadata(
-        raw_buf.getvalue(),
+    atlas_provenance = sanitize_provenance_data(
         {
             "schema_version": PROVENANCE_SCHEMA_V2,
             "workflow_version": "atlas_packer_v1",
@@ -194,35 +193,39 @@ def pack_animation_atlas(
             "pivot": {"x": pivot[0], "y": pivot[1]},
             "pivot_px": pivot_meta["pivot_px"],
             "godot": pivot_meta["godot"],
-        },
+        }
     )
+    png_bytes = embed_png_metadata(raw_buf.getvalue(), atlas_provenance)
     png_sha = _sha(png_bytes)
     png_path = pkg_dir / f"{atlas_id}.png"
     json_path = pkg_dir / f"{atlas_id}.json"
     png_path.write_bytes(png_bytes)
 
-    manifest = {
-        "schema": "assetloom-atlas-v1",
-        "atlas_id": atlas_id,
-        "project_id": project_id,
-        "character_name": character_name,
-        "target_engine": target_engine,
-        "meta": {
-            "image": png_path.name,
-            "format": "RGBA PNG",
-            "size": {"w": atlas.width, "h": atlas.height},
-            "cell": {"w": cell_size, "h": cell_size},
-            "columns": cols,
-            "rows": rows,
-            "frame_count": len(rendered),
-            "pivot": {"x": pivot[0], "y": pivot[1]},
-            "pivot_px": pivot_meta["pivot_px"],
-            "godot": pivot_meta["godot"],
-            "file_hash": png_sha,
-        },
-        "frames": frames_meta,
-        "animations": animations,
-    }
+    manifest = sanitize_provenance_data(
+        {
+            "schema": "assetloom-atlas-v1",
+            "provenance_schema": PROVENANCE_SCHEMA_V2,
+            "atlas_id": atlas_id,
+            "project_id": project_id,
+            "character_name": atlas_provenance["character_name"],
+            "target_engine": target_engine,
+            "meta": {
+                "image": png_path.name,
+                "format": "RGBA PNG",
+                "size": {"w": atlas.width, "h": atlas.height},
+                "cell": {"w": cell_size, "h": cell_size},
+                "columns": cols,
+                "rows": rows,
+                "frame_count": len(rendered),
+                "pivot": {"x": pivot[0], "y": pivot[1]},
+                "pivot_px": pivot_meta["pivot_px"],
+                "godot": pivot_meta["godot"],
+                "file_hash": png_sha,
+            },
+            "frames": frames_meta,
+            "animations": animations,
+        }
+    )
     json_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     json_path.write_bytes(json_bytes)
     return {
