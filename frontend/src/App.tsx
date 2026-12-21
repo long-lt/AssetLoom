@@ -15,6 +15,7 @@ import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
 import { PhaseToolsPanel } from "./components/PhaseToolsPanel";
 import { VersionCompare } from "./components/VersionCompare";
+import { isCurrentRefresh } from "./uiState";
 
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -53,6 +54,7 @@ export default function App() {
   const [notice, setNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const activeProjectIdRef = useRef(activeProjectId);
   const selectedAssetIdRef = useRef(selectedAssetId);
+  const refreshRequestIdRef = useRef(0);
   activeProjectIdRef.current = activeProjectId;
   selectedAssetIdRef.current = selectedAssetId;
 
@@ -60,6 +62,7 @@ export default function App() {
 
   async function refreshProjectData(projectId: string) {
     if (!projectId) return;
+    const refreshRequestId = ++refreshRequestIdRef.current;
     const [aRes, jRes, eRes, cRes, pRes] = await Promise.all([
       api.listAssets(projectId),
       api.listJobs(projectId),
@@ -67,7 +70,14 @@ export default function App() {
       api.listCharacters(projectId),
       api.getPlan(projectId),
     ]);
-    if (activeProjectIdRef.current !== projectId) return;
+    if (
+      !isCurrentRefresh(
+        refreshRequestId,
+        refreshRequestIdRef.current,
+        projectId,
+        activeProjectIdRef.current,
+      )
+    ) return;
     setAssets(aRes.assets);
     setJobs(jRes.jobs);
     setExportsList(eRes.exports);

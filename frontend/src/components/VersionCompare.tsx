@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AssetVersion } from "../api";
+import { reconcileComparisonSelection } from "../uiState";
 
 interface Props {
   assets: AssetVersion[];
@@ -11,19 +12,19 @@ export function VersionCompare({ assets, selectedAsset }: Props) {
   const [rightId, setRightId] = useState<string>("");
   const [mode, setMode] = useState<"slider" | "side">("slider");
   const [splitPct, setSplitPct] = useState(50);
+  const previousSelectedAssetId = useRef<string | null>(null);
 
   useEffect(() => {
-    if (assets.length < 2) {
-      setLeftId(assets[0]?.asset_id ?? "");
-      setRightId("");
-      return;
-    }
-    const right = selectedAsset ?? assets[assets.length - 1];
-    const parent = right.parent_version_id
-      ? assets.find((a) => a.asset_id === right.parent_version_id)
-      : assets.find((a) => a.asset_id !== right.asset_id);
-    setRightId(right.asset_id);
-    setLeftId(parent?.asset_id ?? assets[0].asset_id);
+    const selectedAssetId = selectedAsset?.asset_id ?? null;
+    const next = reconcileComparisonSelection(
+      assets,
+      selectedAssetId,
+      { leftId, rightId },
+      previousSelectedAssetId.current,
+    );
+    previousSelectedAssetId.current = selectedAssetId;
+    setLeftId(next.leftId);
+    setRightId(next.rightId);
   }, [assets, selectedAsset?.asset_id]);
 
   if (assets.length < 2) {
