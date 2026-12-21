@@ -108,8 +108,15 @@ def build_action_pose_prompt(
     action: str,
     prompt: str,
     negative_prompt: str = "",
+    *,
+    apply_pose_prompt: bool = True,
+    apply_pose_negative: bool = True,
 ) -> Tuple[str, str]:
-    """Build action-accurate positive and negative prompts without hardcoding sword lunges onto non-attack poses."""
+    """Build action-accurate positive and negative prompts without hardcoding sword lunges onto non-attack poses.
+
+    Idempotent: avoids duplicating the pose action text if already present or
+    when `apply_pose_prompt` / `apply_pose_negative` is False.
+    """
     valid_prompt, valid_neg = validate_model_prompts(
         prompt=prompt,
         negative_prompt=negative_prompt,
@@ -123,11 +130,17 @@ def build_action_pose_prompt(
             "static T-pose, frozen symmetrical stance",
         ),
     )
-    pos = (
-        f"{pos_desc}, wide empty pure white margin around entire full-body figure, "
-        f"{valid_prompt}, keep exact same character identity, colors and outfit"
-    )
-    neg = f"{neg_desc}, {valid_neg}".strip(", ")
+    if not apply_pose_prompt or pos_desc.lower() in valid_prompt.lower():
+        pos = valid_prompt
+    else:
+        pos = (
+            f"{pos_desc}, wide empty pure white margin around entire full-body figure, "
+            f"{valid_prompt}, keep exact same character identity, colors and outfit"
+        )
+    if not apply_pose_negative or neg_desc.lower() in valid_neg.lower():
+        neg = valid_neg
+    else:
+        neg = f"{neg_desc}, {valid_neg}".strip(", ")
     return validate_model_prompts(prompt=pos, negative_prompt=neg, context="pose")
 
 
@@ -571,6 +584,8 @@ class DiffusersEngine:
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
         skip_translation: bool = False,
+        apply_pose_prompt: bool = True,
+        apply_pose_negative: bool = True,
     ) -> Dict[str, Any]:
         prompt_raw = prompt
         neg_raw = negative_prompt
@@ -582,7 +597,13 @@ class DiffusersEngine:
             skip_negative_translation=skip_translation,
             context="diffusers_pose",
         )
-        pose_pos, pose_neg = build_action_pose_prompt(action, prompt, negative_prompt)
+        pose_pos, pose_neg = build_action_pose_prompt(
+            action,
+            prompt,
+            negative_prompt,
+            apply_pose_prompt=apply_pose_prompt,
+            apply_pose_negative=apply_pose_negative,
+        )
         with self._lock:
             master = Image.open(io.BytesIO(master_png)).convert("RGB")
             init_img = master
@@ -654,7 +675,7 @@ class DiffusersEngine:
                 "negative_prompt": pose_kwargs.get("negative_prompt", ""),
                 "negative_prompt_raw": neg_raw,
                 "prompt_raw": prompt_raw,
-                "prompt_effective": prompt,
+                "prompt_effective": pose_pos,
                 "prompt_translation": translation_meta,
                 "workflow_version": "diffusers_pose_v2",
                 "seed": int(seed),
@@ -1185,6 +1206,8 @@ class ComfyUILocalEngine:
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
         skip_translation: bool = False,
+        apply_pose_prompt: bool = True,
+        apply_pose_negative: bool = True,
     ) -> Dict[str, Any]:
         prompt_raw = prompt
         neg_raw = negative_prompt
@@ -1196,7 +1219,13 @@ class ComfyUILocalEngine:
             skip_negative_translation=skip_translation,
             context="comfyui_pose",
         )
-        pose_prompt, pose_negative = build_action_pose_prompt(action, prompt, negative_prompt)
+        pose_prompt, pose_negative = build_action_pose_prompt(
+            action,
+            prompt,
+            negative_prompt,
+            apply_pose_prompt=apply_pose_prompt,
+            apply_pose_negative=apply_pose_negative,
+        )
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
             requested_cn = controlnet_model or os.environ.get("ASSETLOOM_CONTROLNET_MODEL")
@@ -1319,6 +1348,10 @@ class ComfyUILocalEngine:
                 "sampler": "euler",
                 "scheduler": "normal",
                 "negative_prompt": pose_negative,
+                "negative_prompt_raw": neg_raw,
+                "prompt_raw": prompt_raw,
+                "prompt_effective": pose_prompt,
+                "prompt_translation": translation_meta,
                 "workflow_version": "comfyui_pose_v2",
                 "seed": int(seed),
                 "load_s": elapsed_s if is_cold else 0.0,
@@ -1513,6 +1546,8 @@ class GPUWorkerHandler(BaseHTTPRequestHandler):
                     ip_adapter_weight=body.get("ip_adapter_weight"),
                     ip_adapter_scale=float(body.get("ip_adapter_scale", 0.6)),
                     skip_translation=bool(body.get("skip_translation", False)),
+                    apply_pose_prompt=bool(body.get("apply_pose_prompt", True)),
+                    apply_pose_negative=bool(body.get("apply_pose_negative", True)),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

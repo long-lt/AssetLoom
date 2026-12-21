@@ -741,10 +741,16 @@ class AssetLoomStore:
         }
         if isinstance(gen_params.get("prompt_translation"), dict):
             extra_meta["prompt_translation"] = gen_params["prompt_translation"]
+        neg_raw = (
+            str(gen_params.get("negative_prompt_raw", ""))
+            if "negative_prompt_raw" in gen_params
+            else None
+        )
         replay_meta = build_replay_provenance(
             prompt_raw=asset["prompt_raw"],
             prompt_sent=asset["prompt_sent"],
             negative_prompt=str(gen_params.get("negative_prompt", "")),
+            negative_prompt_raw=neg_raw,
             seed=int(asset["seed"]),
             sampler=gen_params.get("sampler"),
             scheduler=gen_params.get("scheduler"),
@@ -762,6 +768,17 @@ class AssetLoomStore:
         embedded_png = embed_png_metadata(raw, replay_meta)
         rgba_bytes = embedded_png
         png_sha = sha256_bytes(rgba_bytes)
+
+        replay_block: Dict[str, Any] = {
+            "reproducibility": replay_meta["reproducibility"],
+            "original_prompts": replay_meta["original_prompts"],
+            "effective_prompts": replay_meta["effective_prompts"],
+            "generation": replay_meta["generation"],
+            "model": replay_meta["model"],
+            "workflow_version": replay_meta["workflow_version"],
+        }
+        if isinstance(replay_meta.get("prompt_translation"), dict):
+            replay_block["prompt_translation"] = replay_meta["prompt_translation"]
 
         manifest: Dict[str, Any] = sanitize_provenance_data(
             {
@@ -782,13 +799,7 @@ class AssetLoomStore:
                 "file": png_path.name,
                 "file_hash": png_sha,
                 "provenance": safe_provenance,
-                "replay": {
-                    "reproducibility": replay_meta["reproducibility"],
-                    "effective_prompts": replay_meta["effective_prompts"],
-                    "generation": replay_meta["generation"],
-                    "model": replay_meta["model"],
-                    "workflow_version": replay_meta["workflow_version"],
-                },
+                "replay": replay_block,
                 "exported_at": utc_now(),
             }
         )

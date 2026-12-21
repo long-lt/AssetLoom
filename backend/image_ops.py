@@ -102,6 +102,7 @@ def build_replay_provenance(
     prompt_raw: str,
     prompt_sent: str,
     negative_prompt: str = "",
+    negative_prompt_raw: Optional[str] = None,
     seed: int = 0,
     sampler: Optional[str] = None,
     scheduler: Optional[str] = None,
@@ -118,8 +119,20 @@ def build_replay_provenance(
     """Build a versioned, privacy-sanitized v2 PNG provenance payload for generation replay.
 
     Explicitly distinguishes best-effort parameter replay from pixel-identical
-    reproduction (cross-GPU/driver nondeterminism).
+    reproduction (cross-GPU/driver nondeterminism), and keeps original user
+    prompts distinct from effective prompts sent to image models.
     """
+    effective_prompts: Dict[str, Any] = {
+        "prompt_raw": prompt_raw,
+        "prompt_sent": prompt_sent,
+        "negative_prompt": negative_prompt,
+    }
+    if negative_prompt_raw is not None:
+        effective_prompts["negative_prompt_raw"] = negative_prompt_raw
+    original_prompts: Dict[str, Any] = {
+        "prompt_raw": prompt_raw,
+        "negative_prompt_raw": negative_prompt_raw if negative_prompt_raw is not None else negative_prompt,
+    }
     payload: Dict[str, Any] = {
         "schema_version": PROVENANCE_SCHEMA_V2,
         "reproducibility": {
@@ -131,11 +144,8 @@ def build_replay_provenance(
                 "not guaranteed to be pixel-identical to this exported image."
             ),
         },
-        "effective_prompts": {
-            "prompt_raw": prompt_raw,
-            "prompt_sent": prompt_sent,
-            "negative_prompt": negative_prompt,
-        },
+        "original_prompts": original_prompts,
+        "effective_prompts": effective_prompts,
         "generation": {
             "seed": int(seed),
             "sampler": sampler,

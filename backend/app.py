@@ -319,6 +319,8 @@ def create_app(
         skip_prompt_translation: bool = False,
         skip_negative_translation: bool = False,
         append_style_keywords: bool = True,
+        apply_pose_prompt: bool = True,
+        apply_pose_negative: bool = True,
         original_prompt_raw: Optional[str] = None,
         original_negative_raw: Optional[str] = None,
     ) -> None:
@@ -416,6 +418,8 @@ def create_app(
                         "prompt": prompt_sent,
                         "negative_prompt": neg_sent,
                         "skip_translation": True,
+                        "apply_pose_prompt": apply_pose_prompt,
+                        "apply_pose_negative": apply_pose_negative,
                         "style": req.style,
                         "seed": req.seed,
                         "strength": req.strength,
@@ -1113,12 +1117,23 @@ def create_app(
 
         png_prov = read_png_provenance(raw_png)
         gen_params = asset.get("generation_params") or {}
+        fallback_eff: Dict[str, Any] = {
+            "prompt_raw": asset["prompt_raw"],
+            "prompt_sent": asset["prompt_sent"],
+            "negative_prompt": str(gen_params.get("negative_prompt", "")),
+        }
+        if "negative_prompt_raw" in gen_params:
+            fallback_eff["negative_prompt_raw"] = str(gen_params.get("negative_prompt_raw", ""))
         prov_source: Dict[str, Any] = png_prov or {
-            "effective_prompts": {
+            "original_prompts": {
                 "prompt_raw": asset["prompt_raw"],
-                "prompt_sent": asset["prompt_sent"],
-                "negative_prompt": str(gen_params.get("negative_prompt", "")),
+                "negative_prompt_raw": str(
+                    gen_params["negative_prompt_raw"]
+                    if "negative_prompt_raw" in gen_params
+                    else gen_params.get("negative_prompt", "")
+                ),
             },
+            "effective_prompts": fallback_eff,
             "generation": {
                 "seed": asset["seed"],
                 "steps": gen_params.get("steps"),
@@ -1172,47 +1187,74 @@ def create_app(
             mask_box=asset.get("mask_box") if job_type == "inpaint" else None,
             feather_px=int(asset.get("feather_px") or 0),
         )
-        prev_trans = (
-            png_prov.get("prompt_translation")
-            if isinstance(png_prov, dict) and isinstance(png_prov.get("prompt_translation"), dict)
-            else gen_params.get("prompt_translation")
-        )
+        def _resolve_prev_translation() -> Optional[Dict[str, Any]]:
+            if isinstance(png_prov, dict):
+                if isinstance(png_prov.get("prompt_translation"), dict):
+                    return png_prov["prompt_translation"]
+                replay_blk = png_prov.get("replay")
+                if isinstance(replay_blk, dict) and isinstance(replay_blk.get("prompt_translation"), dict):
+                    return replay_blk["prompt_translation"]
+            if isinstance(gen_params.get("prompt_translation"), dict):
+                return gen_params["prompt_translation"]
+            return None
+
+        def _field_already_translated(trans_meta: Optional[Dict[str, Any]], field: str) -> bool:
+            if not isinstance(trans_meta, dict):
+                return False
+            if trans_meta.get(f"{field}_translated") is True:
+                return True
+            return trans_meta.get(f"{field}_status") == "skipped_already_effective"
+
+        prev_trans = _resolve_prev_translation()
         already_translated_prompt = bool(
-            req.prompt_override is None
-            and (
-                (isinstance(prev_trans, dict) and prev_trans.get("prompt_translated"))
-                or (
-                    asset.get("prompt_sent")
-                    and asset.get("prompt_raw")
-                    and asset["prompt_sent"] != asset["prompt_raw"]
-                )
-            )
+            req.prompt_override is None and _field_already_translated(prev_trans, "prompt")
         )
         already_translated_neg = bool(
-            req.negative_prompt_override is None
-            and (
-                (isinstance(prev_trans, dict) and prev_trans.get("negative_prompt_translated"))
-                or (
-                    gen_params.get("negative_prompt")
-                    and gen_params.get("negative_prompt_raw")
-                    and gen_params["negative_prompt"] != gen_params["negative_prompt_raw"]
-                )
-            )
+            req.negative_prompt_override is None and _field_already_translated(prev_trans, "negative_prompt")
         )
-        orig_raw_prompt = (
-            req.prompt_override
-            if req.prompt_override is not None
-            else str(
-                (prov_source.get("effective_prompts") or {}).get("prompt_raw")
-                or asset["prompt_raw"]
-                or replay_prompt
-            )
+
+        orig_prompts_blk = (
+            prov_source.get("original_prompts")
+            if isinstance(prov_source.get("original_prompts"), dict)
+            else {}
         )
-        orig_raw_neg = (
-            req.negative_prompt_override
-            if req.negative_prompt_override is not None
-            else str(gen_params.get("negative_prompt_raw") or replay_neg)
+        eff_prompts_blk = (
+            prov_source.get("effective_prompts")
+            if isinstance(prov_source.get("effective_prompts"), dict)
+            else {}
         )
+        legacy_prov_blk = (
+            prov_source.get("provenance")
+            if isinstance(prov_source.get("provenance"), dict)
+            else {}
+        )
+        if req.prompt_override is not None:
+            orig_raw_prompt = req.prompt_override
+        else:
+            orig_raw_prompt = replay_prompt
+            for cand in (
+                orig_prompts_blk.get("prompt_raw"),
+                eff_prompts_blk.get("prompt_raw"),
+                legacy_prov_blk.get("prompt_raw"),
+                asset.get("prompt_raw"),
+            ):
+                if cand is not None and str(cand) != "":
+                    orig_raw_prompt = str(cand)
+                    break
+
+        if req.negative_prompt_override is not None:
+            orig_raw_neg = req.negative_prompt_override
+        else:
+            orig_raw_neg = replay_neg
+            for cand in (
+                orig_prompts_blk.get("negative_prompt_raw"),
+                eff_prompts_blk.get("negative_prompt_raw"),
+                legacy_prov_blk.get("negative_prompt_raw"),
+                gen_params.get("negative_prompt_raw"),
+            ):
+                if cand is not None:
+                    orig_raw_neg = str(cand)
+                    break
 
         job = store.create_job(
             asset["project_id"],
@@ -1229,6 +1271,8 @@ def create_app(
             skip_prompt_translation=already_translated_prompt,
             skip_negative_translation=already_translated_neg,
             append_style_keywords=(req.prompt_override is not None),
+            apply_pose_prompt=(job_type != "pose" or req.prompt_override is not None),
+            apply_pose_negative=(job_type != "pose" or req.negative_prompt_override is not None),
             original_prompt_raw=orig_raw_prompt,
             original_negative_raw=orig_raw_neg,
         )
