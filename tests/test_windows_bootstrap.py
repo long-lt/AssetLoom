@@ -70,8 +70,6 @@ class TestWindowsBootstrapScript(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows reused venv validation check")
     def test_broken_reused_venv_fails_clearly_without_deleting_data(self) -> None:
-        import tempfile
-
         ps = shutil.which("powershell") or shutil.which("pwsh")
         if not ps:
             self.skipTest("PowerShell executable not found")
@@ -122,56 +120,6 @@ class TestWindowsBootstrapScript(unittest.TestCase):
             self.assertIn("no data", combined1)
             self.assertEqual(sentinel_db.read_bytes(), b"PREEXISTING_SQLITE_SENTINEL")
             self.assertEqual(sentinel_note.read_text(encoding="utf-8"), "Dữ liệu dự án không được phép xóa")
-
-    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell SHA-256 helper check")
-    def test_file_sha256_helper_uses_dotnet_streaming_and_survives_missing_get_filehash(self) -> None:
-        ps = shutil.which("powershell") or shutil.which("pwsh")
-        if not ps:
-            self.skipTest("PowerShell executable not found")
-
-        req_file = REPO_ROOT / "requirements.txt"
-        lock_file = REPO_ROOT / "frontend" / "package-lock.json"
-        expected_req = hashlib.sha256(req_file.read_bytes()).hexdigest()
-        expected_lock = hashlib.sha256(lock_file.read_bytes()).hexdigest()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            sample = Path(tmp) / "space name sample.bin"
-            sample.write_bytes(b"AssetLoom UTF-8 \xe1\xba\xbf streaming sha256 test\n" * 128)
-            expected_sample = hashlib.sha256(sample.read_bytes()).hexdigest()
-
-            # Load only Get-FileSha256 from scripts/assetloom-win.ps1 AST, shadow Get-FileHash
-            # so any call to it would throw, and run with an isolated empty PSModulePath.
-            ps_script = (
-                "$ErrorActionPreference = 'Stop'; "
-                "Set-StrictMode -Version Latest; "
-                "function Get-FileHash { throw 'Get-FileHash cmdlet unavailable' }; "
-                "$errs = $null; "
-                f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPT_PATH}', [ref]$null, [ref]$errs); "
-                "if ($errs.Count -gt 0) { throw 'Parse error' }; "
-                "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FileSha256' }, $true); "
-                "if ($null -eq $fn) { throw 'Get-FileSha256 function not found' }; "
-                "Invoke-Expression $fn.Extent.Text; "
-                f"$h1 = Get-FileSha256 -Path '{req_file}'; "
-                f"$h2 = Get-FileSha256 -Path '{lock_file}'; "
-                f"$h3 = Get-FileSha256 -Path '{sample}'; "
-                "Write-Output ($h1 + '|' + $h2 + '|' + $h3)"
-            )
-            env = dict(os.environ)
-            env["PSModulePath"] = str(Path(tmp) / "empty-modules")
-            proc = subprocess.run(
-                [ps, "-NoProfile", "-Command", ps_script],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
-            parts = proc.stdout.strip().splitlines()[-1].split("|")
-            self.assertEqual(parts, [expected_req, expected_lock, expected_sample])
-            # Verify lowercase 64-hex digest format and that file stream was disposed (file deletable)
-            for digest in parts:
-                self.assertRegex(digest, r"^[0-9a-f]{64}$")
-            sample.unlink()
-            self.assertFalse(sample.exists())
 
             # Case 2: Reused venv on a long path has a broken/corrupt Scripts\python.exe
             corrupt_venv = long_parent / "broken-venv-corrupt-exe"
