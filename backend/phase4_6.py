@@ -30,6 +30,44 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+FOOT_SCAN_ROWS = 24  # lowest pixel rows used to find the planted foot center
+
+
+def _foot_center_x(im: Image.Image) -> float:
+    """Horizontal center of the lowest opaque rows (the planted foot line).
+
+    Matches the SVHK pilot workers' grounding rule so capes, weapons or an
+    asymmetric silhouette do not pull the foot off the Godot pivot line.
+    """
+    alpha = im.getchannel("A")
+    width, height = im.size
+    strip = alpha.crop((0, max(0, height - FOOT_SCAN_ROWS), width, height))
+    box = strip.getbbox()
+    if box is None:
+        return width / 2.0
+    return (box[0] + box[2]) / 2.0
+
+
+def _pivot_metadata(cell_size: int, pivot: Tuple[float, float]) -> Dict[str, Any]:
+    """Pixel pivot and Godot Sprite2D/AnimatedSprite2D (centered=true) offset."""
+    pivot_px = {
+        "x": round(cell_size * pivot[0]),
+        "y": round(cell_size * pivot[1]),
+    }
+    return {
+        "pivot_px": pivot_px,
+        "godot": {
+            "centered": True,
+            # Godot draws the frame at offset - frame_size/2 when centered.
+            # Derive from pivot_px so the rounded pixel lands exactly on origin.
+            "offset": {
+                "x": round(cell_size / 2 - pivot_px["x"], 4),
+                "y": round(cell_size / 2 - pivot_px["y"], 4),
+            },
+        },
+    }
+
+
 def _place_on_cell(
     src: Image.Image,
     cell_size: int,
@@ -54,7 +92,9 @@ def _place_on_cell(
             im = im.crop(b2)
     anchor_x = round(cell_size * pivot[0])
     anchor_y = round(cell_size * pivot[1])
-    left = max(2, min(cell_size - im.width - 2, anchor_x + dx - im.width // 2))
+    foot_x = _foot_center_x(im)
+    left = round(anchor_x + dx - foot_x)
+    left = max(2, min(cell_size - im.width - 2, left))
     top = max(2, min(cell_size - im.height - 2, anchor_y - im.height))
     canvas = Image.new("RGBA", (cell_size, cell_size), (0, 0, 0, 0))
     canvas.alpha_composite(im, (left, top))
@@ -118,6 +158,7 @@ def pack_animation_atlas(
     rows = math.ceil(len(rendered) / cols)
     atlas = Image.new("RGBA", (cols * cell_size, rows * cell_size), (0, 0, 0, 0))
     frames_meta: Dict[str, Any] = {}
+    pivot_meta = _pivot_metadata(cell_size, pivot)
 
     for idx, (fid, frame_im) in enumerate(rendered):
         x = (idx % cols) * cell_size
@@ -126,6 +167,7 @@ def pack_animation_atlas(
         frames_meta[fid] = {
             "frame": {"x": x, "y": y, "w": cell_size, "h": cell_size},
             "pivot": {"x": pivot[0], "y": pivot[1]},
+            "pivot_px": pivot_meta["pivot_px"],
         }
 
     atlas_id = f"atlas_{uuid.uuid4().hex[:8]}"
@@ -143,6 +185,8 @@ def pack_animation_atlas(
             "target_engine": target_engine,
             "cell_size": cell_size,
             "pivot": {"x": pivot[0], "y": pivot[1]},
+            "pivot_px": pivot_meta["pivot_px"],
+            "godot": pivot_meta["godot"],
         },
     )
     png_sha = _sha(png_bytes)
@@ -165,6 +209,8 @@ def pack_animation_atlas(
             "rows": rows,
             "frame_count": len(rendered),
             "pivot": {"x": pivot[0], "y": pivot[1]},
+            "pivot_px": pivot_meta["pivot_px"],
+            "godot": pivot_meta["godot"],
             "file_hash": png_sha,
         },
         "frames": frames_meta,
