@@ -26,11 +26,11 @@ class TestCIAndLicenseDocs(unittest.TestCase):
         self.assertIn("backend-coverage.xml", yml)
         self.assertIn("<source>.</source>", yml)
         self.assertIn("actions/upload-artifact@v4", yml)
-        # Frontend tests + relative LCOV coverage + build
+        # Frontend tests + relative LCOV coverage (repo-root base SF:frontend/...) + build
         self.assertIn("frontend-tests-build:", yml)
         self.assertIn("npm ci", yml)
         self.assertIn("frontend-coverage.lcov", yml)
-        self.assertIn("path.relative(root,raw)", yml)
+        self.assertIn("path.relative(root,abs)", yml)
         self.assertIn("npm run build", yml)
         # Windows bootstrap smoke with temp dir, UTF-8 env & safe rerun
         self.assertIn("windows-bootstrap-smoke:", yml)

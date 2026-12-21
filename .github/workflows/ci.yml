@@ -57,7 +57,7 @@ jobs:
         run: |
           mkdir -p ../artifacts
           node --experimental-strip-types --disable-warning=ExperimentalWarning --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=../artifacts/frontend-coverage.lcov --test-reporter=spec --test-reporter-destination=stdout tests/ui_state_regression.test.ts
-          node -e "const fs=require('fs'), path=require('path'); const root=path.resolve('..'); const f=path.join(root,'artifacts','frontend-coverage.lcov'); const out=fs.readFileSync(f,'utf8').split(/\r?\n/).map(line=>{ if(!line.startsWith('SF:')) return line; const raw=line.slice(3).trim(); const rel=path.isAbsolute(raw)?path.relative(root,raw):raw; return 'SF:'+rel.split(path.sep).join('/'); }).join('\n'); fs.writeFileSync(f,out,'utf8');"
+          node -e "const fs=require('fs'), path=require('path'); const root=path.resolve('..'); const f=path.join(root,'artifacts','frontend-coverage.lcov'); const out=fs.readFileSync(f,'utf8').split(/\r?\n/).map(line=>{ if(!line.startsWith('SF:')) return line; const abs=path.resolve(line.slice(3).trim()); const rel=path.relative(root,abs); return 'SF:'+rel.split(path.sep).join('/'); }).join('\n'); fs.writeFileSync(f,out,'utf8');"
       - name: Build TypeScript & Vite production bundle
         working-directory: frontend
         run: npm run build
