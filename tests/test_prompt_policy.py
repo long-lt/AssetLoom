@@ -1,13 +1,14 @@
-"""Tests enforcing English-only image-model prompts across all AssetLoom entry points.
+"""Tests for English built-in templates/defaults and verbatim multilingual user prompt passthrough.
 
 Covers:
-- Shared boundary (backend.prompt_policy): allows proper names with diacritics
-  (not ASCII-only), rejects known non-English prose and negative prompts without
-  silently dropping text.
-- Built-in templates audit (gpu_worker, benchmark_d4_pilot, prompt_policy).
-- Outgoing provider payload inspection using fake ComfyUI and fake Diffusers
-  providers for create, regenerate, inpaint, pose, batch, and replay.
-- Preservation of original legacy PNG and JSON metadata containing non-English text.
+- Built-in templates and default positive/negative prompts are English.
+- Ordinary type, size, and safety checks (empty prompt, non-string, NUL byte,
+  max length) are enforced without any language detection, blocking, or translation.
+- Exact Unicode payload passthrough on BOTH fake ComfyUI and fake Diffusers
+  providers across create, regenerate, inpaint, and pose.
+- Backend create/inpaint/pose/batch and legacy PNG/JSON replay with NO English
+  override, preserving original PNG blob, DB metadata, and old export manifest
+  JSON + PNG SHA-256 hashes bit-identical.
 """
 from __future__ import annotations
 
@@ -34,9 +35,10 @@ from backend.hardware_advisor import HardwareProfile
 from backend.image_ops import read_png_provenance
 from backend.prompt_policy import (
     ENGLISH_DEFAULT_NEGATIVE_PROMPT,
+    ENGLISH_DEFAULT_POSITIVE_PROMPT,
     ENGLISH_STYLE_TEMPLATES,
-    PromptLanguageError,
-    enforce_english_model_prompts,
+    MAX_PROMPT_CHARS,
+    validate_model_prompts,
 )
 from workers.benchmark_d4_pilot import (
     D4_BENCHMARK_CASES,
@@ -280,209 +282,148 @@ def _build_fake_torch_module() -> types.ModuleType:
 
 
 class PromptPolicyUnitTests(unittest.TestCase):
-    def test_allows_english_with_non_ascii_proper_names_and_loanwords(self) -> None:
-        cases = [
-            "full-body 2D game sprite of General Lý Thường Kiệt in bronze armor holding a curved sword",
-            "heroine Trưng Trắc riding into battle, bold black ink outline, flat cel-shaded colors",
-            "scholar Nguyễn Trãi in emerald silk robe, soft painterly lighting",
-            "knight Jeanne d'Arc holding an épée outside a rustic café, clean silhouette",
-            "archer José aiming a wooden bow, full body sprite on pure white background",
-            "Lý Thường Kiệt, full-body 2D sprite in bronze armor",
-        ]
-        for text in cases:
-            p, neg = enforce_english_model_prompts(
-                prompt=text,
-                negative_prompt=ENGLISH_DEFAULT_NEGATIVE_PROMPT,
-            )
-            self.assertEqual(p, text)
-            self.assertEqual(neg, ENGLISH_DEFAULT_NEGATIVE_PROMPT)
+    def test_builtin_templates_and_defaults_are_english_ascii(self) -> None:
+        # Built-in defaults and templates are authored in English
+        for text in [
+            ENGLISH_DEFAULT_POSITIVE_PROMPT,
+            ENGLISH_DEFAULT_NEGATIVE_PROMPT,
+            D4_NEGATIVE_PROMPT,
+            *ENGLISH_STYLE_TEMPLATES.values(),
+        ]:
+            self.assertTrue(text.strip())
+            self.assertTrue(text.isascii(), f"Built-in template should be English ASCII: {text!r}")
 
-    def test_allows_valid_short_english_tags_in_both_fields(self) -> None:
-        short_prompts = [
-            "hero",
-            "hero idle",
-            "knight hero",
-            "gold emblem",
-            "flat cel-shaded",
-            "pixel art, 2d sprite",
-            "wide shot, clean silhouette",
-        ]
-        short_negatives = [
-            "blurry",
-            "blurry, lowres",
-            "cropped feet, extra limbs",
-            "no shadow",
-            "text, watermark",
-        ]
-        for p in short_prompts:
-            for neg in short_negatives:
-                got_p, got_neg = enforce_english_model_prompts(prompt=p, negative_prompt=neg)
-                self.assertEqual(got_p, p)
-                self.assertEqual(got_neg, neg)
-
-    def test_rejects_non_english_italian_dutch_mixed_and_uncertain_on_both_fields(self) -> None:
-        bad_prompts = [
-            # Vietnamese (accented & unaccented)
-            "Tướng quân Lý Thường Kiệt cầm kiếm mặc giáp đồng trên nền trắng",
-            "tuong linh cam kiem mac giap do nen trang",
-            # Non-Latin scripts
-            "手持长剑的将军角色立绘",
-            "рыцарь в доспехах с мечом",
-            # Spanish & French
-            "guerrero con armadura dorada y espada sobre fondo blanco",
-            "chevalier avec armure et épée sur fond blanc",
-            # Italian & Dutch
-            "cavaliere con armatura d'oro e spada su sfondo bianco",
-            "guerriero medievale con scudo luminoso",
-            "ridder in gouden harnas met zwaard op witte achtergrond",
-            "volledige figuur zonder schaduw op witte achtergrond",
-            # Mixed English + non-English clauses
-            "full-body 2D sprite of knight, sfocato e piedi tagliati",
-            "knight hero in silver armor, op witte achtergrond zonder schaduw",
-            "hero sprite op witte achtergrond",
-            "full-body warrior, cavaliere con spada",
-            # Uncertain / unrecognized Latin text (not in any blocklist) & bare name without English
-            "blorptax flibber wuzzle",
-            "hero sprite, zqxv plorm",
-            "Lý Thường Kiệt",
-        ]
-        for bad in bad_prompts:
-            with self.assertRaises(PromptLanguageError, msg=f"Expected prompt rejection for: {bad!r}") as ctx:
-                enforce_english_model_prompts(prompt=bad, negative_prompt="blurry, lowres")
-            self.assertEqual(ctx.exception.field_name, "prompt")
-            msg = str(ctx.exception).lower()
-            self.assertIn("english", msg)
-            self.assertIn("rewrite", msg)
-
-        bad_negatives = [
-            "mờ nhòe, mất chân, thừa ngón tay, có chữ",
-            "模糊, 水印, 文字",
-            "fondo borroso, sin pies",
-            # Italian & Dutch negative prompts
-            "sfocato, piedi tagliati, sfondo complesso",
-            "wazig, slechte kwaliteit, afgesneden voeten",
-            # Mixed English + Italian/Dutch/uncertain negative prompts
-            "blurry, lowres, achtergrond wazig",
-            "blurry, sfocato",
-            "watermark, zonder schaduw",
-            "blurry, blorptax flibber",
-        ]
-        for bad_neg in bad_negatives:
-            with self.assertRaises(PromptLanguageError, msg=f"Expected negative_prompt rejection for: {bad_neg!r}") as ctx:
-                enforce_english_model_prompts(
-                    prompt="full-body 2D game knight sprite on pure white background",
-                    negative_prompt=bad_neg,
-                )
-            self.assertEqual(ctx.exception.field_name, "negative_prompt")
-            self.assertIn("rewrite", str(ctx.exception).lower())
-
-    def test_all_builtin_templates_are_valid_english(self) -> None:
-        enforce_english_model_prompts(
-            prompt="full-body hero sprite",
-            negative_prompt=ENGLISH_DEFAULT_NEGATIVE_PROMPT,
-        )
-        for style, tpl in ENGLISH_STYLE_TEMPLATES.items():
-            enforce_english_model_prompts(prompt=tpl, negative_prompt=D4_NEGATIVE_PROMPT, context=style)
-        for action in ACTION_POSE_DESCRIPTORS:
-            built_prompt, built_neg = build_action_pose_prompt(
-                prompt="hero Lý Thường Kiệt in bronze armor",
+        for action, (pos_tpl, neg_tpl) in ACTION_POSE_DESCRIPTORS.items():
+            self.assertTrue(pos_tpl.isascii(), f"Action {action} pos template not English ASCII")
+            self.assertTrue(neg_tpl.isascii(), f"Action {action} neg template not English ASCII")
+            built_pos, built_neg = build_action_pose_prompt(
+                prompt="hero in bronze armor",
                 action=action,
                 negative_prompt=D4_NEGATIVE_PROMPT,
             )
-            enforce_english_model_prompts(prompt=built_prompt, negative_prompt=built_neg, context=action)
+            self.assertTrue(built_pos.isascii())
+            self.assertTrue(built_neg.isascii())
+
         for case in D4_BENCHMARK_CASES:
-            enforce_english_model_prompts(prompt=case["prompt"], negative_prompt=D4_NEGATIVE_PROMPT)
-            enforce_english_model_prompts(prompt=case["inpaint_prompt"], negative_prompt=D4_NEGATIVE_PROMPT)
+            self.assertTrue(case["prompt"].isascii())
+            self.assertTrue(case["inpaint_prompt"].isascii())
+
+    def test_user_prompts_in_any_language_pass_through_verbatim(self) -> None:
+        multilingual_pairs = [
+            ("Tướng quân Lý Thường Kiệt cầm kiếm mặc giáp đồng", "mờ nhòe, mất chân, chữ ký"),
+            ("手持长剑的将军角色立绘", "模糊, 水印, 文字"),
+            ("рыцарь в доспехах с мечом", "размытый фон, обрезанные ноги"),
+            ("cavaliere con armatura d'oro e spada su sfondo bianco", "sfocato, piedi tagliati"),
+            ("ridder in gouden harnas met zwaard op witte achtergrond", "wazig, afgesneden voeten"),
+            ("full-body 2D sprite of knight, sfocato e piedi tagliati", "blurry, achtergrond wazig"),
+            ("blorptax flibber wuzzle", "zqxv plorm"),
+        ]
+        for prompt, neg in multilingual_pairs:
+            got_p, got_n = validate_model_prompts(prompt=prompt, negative_prompt=neg)
+            self.assertEqual(got_p, prompt)
+            self.assertEqual(got_n, neg)
+
+    def test_ordinary_type_size_and_safety_checks_remain_enforced(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt="   ", negative_prompt="")
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt=None, negative_prompt="")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt=123, negative_prompt="")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt="hero\x00injected", negative_prompt="")
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt="hero", negative_prompt="blurry\x00bad")
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt="a" * (MAX_PROMPT_CHARS + 1), negative_prompt="")
+        with self.assertRaises(ValueError):
+            validate_model_prompts(prompt="hero", negative_prompt="b" * (MAX_PROMPT_CHARS + 1))
 
 
 class FakeComfyUIProviderPayloadTests(unittest.TestCase):
-    def test_comfyui_create_regenerate_inpaint_pose_payloads_and_rejections(self) -> None:
+    def test_comfyui_passes_exact_unicode_payloads_verbatim_and_enforces_safety_bounds(self) -> None:
         sample_png = _make_rgba_png()
         with _FakeComfyServer(sample_png) as fake_comfy:
             engine = ComfyUILocalEngine(_fake_hw(), comfyui_url=fake_comfy.url)
 
-            # 1. Create
-            concept_prompt = "full-body 2D sprite of Lý Thường Kiệt in teal and bronze armor"
-            neg_prompt = "blurry, lowres, cropped feet, text, watermark"
+            vn_prompt = "Tướng quân Lý Thường Kiệt cầm kiếm mặc giáp đồng trên nền trắng"
+            vn_neg = "mờ nhòe, mất chân, chữ ký, nền phức tạp"
+            cjk_prompt = "手持长剑的将军角色立绘 — 全身立绘"
+            cjk_neg = "模糊, 水印, 截断脚部"
+            it_prompt = "cresta d'oro sul petto di Trưng Trắc"
+            nl_neg = "wazig, afgesneden voeten, zonder schaduw"
+            pose_prompt = "рыцарь José в броне"
+
+            # 1. Create (Vietnamese)
             engine.generate_concept(
-                prompt=concept_prompt,
-                negative_prompt=neg_prompt,
+                prompt=vn_prompt,
+                negative_prompt=vn_neg,
                 style="painterly",
                 seed=101,
                 steps=8,
             )
-            # 2. Regenerate (new seed)
+            # 2. Regenerate (CJK)
             engine.generate_concept(
-                prompt=concept_prompt,
-                negative_prompt=neg_prompt,
+                prompt=cjk_prompt,
+                negative_prompt=cjk_neg,
                 style="painterly",
                 seed=202,
                 steps=8,
             )
-            # 3. Inpaint
-            inpaint_prompt = "ornate golden dragon crest on chest armor for Trưng Trắc"
+            # 3. Inpaint (Italian + Vietnamese name + Dutch negative)
             engine.generate_inpaint(
                 original_png=sample_png,
                 mask_box=(20, 20, 44, 44),
                 feather_px=2,
-                prompt=inpaint_prompt,
-                negative_prompt=neg_prompt,
+                prompt=it_prompt,
+                negative_prompt=nl_neg,
                 style="painterly",
                 seed=303,
                 steps=8,
             )
-            # 4. Pose
-            pose_prompt = "full-body warrior José in steel armor"
+            # 4. Pose (Cyrillic + accented name)
             engine.generate_pose(
                 master_png=sample_png,
                 prompt=pose_prompt,
                 action="attack",
-                negative_prompt=neg_prompt,
+                negative_prompt=vn_neg,
                 style="painterly",
                 seed=404,
                 steps=8,
             )
 
             self.assertEqual(len(fake_comfy.prompt_payloads), 4)
-            # Inspect exact outgoing ComfyUI CLIPTextEncode texts
-            for idx, record in enumerate(fake_comfy.prompt_payloads):
-                pos_text = record["clip_texts"]["2"]
-                neg_text = record["clip_texts"]["3"]
-                enforce_english_model_prompts(prompt=pos_text, negative_prompt=neg_text, context=f"comfy_{idx}")
-                self.assertIn(neg_prompt, neg_text)
+            self.assertEqual(fake_comfy.prompt_payloads[0]["clip_texts"]["2"], vn_prompt)
+            self.assertEqual(fake_comfy.prompt_payloads[0]["clip_texts"]["3"], vn_neg)
+            self.assertEqual(fake_comfy.prompt_payloads[1]["clip_texts"]["2"], cjk_prompt)
+            self.assertEqual(fake_comfy.prompt_payloads[1]["clip_texts"]["3"], cjk_neg)
+            self.assertEqual(fake_comfy.prompt_payloads[2]["clip_texts"]["2"], it_prompt)
+            self.assertEqual(fake_comfy.prompt_payloads[2]["clip_texts"]["3"], nl_neg)
+            self.assertIn(pose_prompt, fake_comfy.prompt_payloads[3]["clip_texts"]["2"])
+            self.assertIn(vn_neg, fake_comfy.prompt_payloads[3]["clip_texts"]["3"])
 
-            self.assertIn("Lý Thường Kiệt", fake_comfy.prompt_payloads[0]["clip_texts"]["2"])
-            self.assertIn("Lý Thường Kiệt", fake_comfy.prompt_payloads[1]["clip_texts"]["2"])
-            self.assertIn("Trưng Trắc", fake_comfy.prompt_payloads[2]["clip_texts"]["2"])
-            self.assertIn("José", fake_comfy.prompt_payloads[3]["clip_texts"]["2"])
-            self.assertIn("attack action pose", fake_comfy.prompt_payloads[3]["clip_texts"]["2"])
-
-            # Rejections MUST NOT send any request to ComfyUI
+            # Ordinary safety bounds still block BEFORE calling ComfyUI
             sent_before = len(fake_comfy.prompt_payloads)
-            with self.assertRaises(PromptLanguageError):
-                engine.generate_concept(
-                    prompt="Tướng quân cầm kiếm mặc giáp đỏ",
-                    negative_prompt=neg_prompt,
-                )
-            with self.assertRaises(PromptLanguageError):
+            with self.assertRaises(ValueError):
+                engine.generate_concept(prompt="bad\x00prompt", negative_prompt="")
+            with self.assertRaises(ValueError):
                 engine.generate_inpaint(
                     original_png=sample_png,
                     mask_box=(20, 20, 44, 44),
-                    prompt="golden emblem on chest",
-                    negative_prompt="mờ nhòe, mất chân",
+                    prompt="   ",
+                    negative_prompt="",
                 )
-            with self.assertRaises(PromptLanguageError):
+            with self.assertRaises(ValueError):
                 engine.generate_pose(
                     master_png=sample_png,
-                    prompt="手持长剑的武将",
+                    prompt="x" * (MAX_PROMPT_CHARS + 1),
                     action="idle",
-                    negative_prompt=neg_prompt,
                 )
             self.assertEqual(len(fake_comfy.prompt_payloads), sent_before)
 
 
 class FakeDiffusersProviderPayloadTests(unittest.TestCase):
-    def test_diffusers_create_regenerate_inpaint_pose_payloads_and_rejections(self) -> None:
+    def test_diffusers_passes_exact_unicode_payloads_verbatim_and_enforces_safety_bounds(self) -> None:
         sample_png = _make_rgba_png()
         fake_calls: list[dict] = []
         load_calls: list[tuple] = []
@@ -502,84 +443,83 @@ class FakeDiffusersProviderPayloadTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
             engine, "_load_pipeline", side_effect=_fake_load
         ):
-            neg_prompt = "blurry, watermark, cropped feet"
-            # 1. Create
+            vn_prompt = "Nhân vật Nguyễn Trãi mặc áo dài lụa xanh lục"
+            vn_neg = "mờ nhòe, mất chân, chữ ký"
+            cjk_prompt = "青铜铠甲武将全身立绘"
+            cjk_neg = "模糊, 水印"
+            nl_prompt = "gouden drakenembleem voor Trưng Trắc"
+            it_neg = "sfocato, piedi tagliati"
+            pose_prompt = "Jeanne d'Arc cầm kiếm"
+
+            # 1. Create (Vietnamese)
             engine.generate_concept(
-                prompt="full-body 2D sprite of Nguyễn Trãi in green scholar robe",
-                negative_prompt=neg_prompt,
+                prompt=vn_prompt,
+                negative_prompt=vn_neg,
                 style="cel_shading",
                 seed=11,
                 width=64,
                 height=64,
                 steps=4,
             )
-            # 2. Regenerate
+            # 2. Regenerate (CJK)
             engine.generate_concept(
-                prompt="full-body 2D sprite of Nguyễn Trãi in green scholar robe",
-                negative_prompt=neg_prompt,
+                prompt=cjk_prompt,
+                negative_prompt=cjk_neg,
                 style="cel_shading",
                 seed=22,
                 width=64,
                 height=64,
                 steps=4,
             )
-            # 3. Inpaint
+            # 3. Inpaint (Dutch + Vietnamese name + Italian negative)
             engine.generate_inpaint(
                 original_png=sample_png,
                 mask_box=(16, 16, 48, 48),
                 feather_px=2,
-                prompt="bright silver phoenix clasp for Trưng Trắc",
-                negative_prompt=neg_prompt,
+                prompt=nl_prompt,
+                negative_prompt=it_neg,
                 style="cel_shading",
                 seed=33,
                 steps=4,
             )
-            # 4. Pose
+            # 4. Pose (mixed Unicode)
             engine.generate_pose(
                 master_png=sample_png,
-                prompt="heroine Jeanne d'Arc in silver armor",
+                prompt=pose_prompt,
                 action="victory",
-                negative_prompt=neg_prompt,
+                negative_prompt=vn_neg,
                 style="cel_shading",
                 seed=44,
                 steps=4,
             )
 
             self.assertEqual(len(fake_calls), 4)
-            for idx, call in enumerate(fake_calls):
-                enforce_english_model_prompts(
-                    prompt=call["prompt"],
-                    negative_prompt=call["negative_prompt"],
-                    context=f"diffusers_{idx}",
-                )
-                self.assertIn(neg_prompt, call["negative_prompt"])
+            self.assertEqual(fake_calls[0]["prompt"], vn_prompt)
+            self.assertEqual(fake_calls[0]["negative_prompt"], vn_neg)
+            self.assertEqual(fake_calls[1]["prompt"], cjk_prompt)
+            self.assertEqual(fake_calls[1]["negative_prompt"], cjk_neg)
+            self.assertEqual(fake_calls[2]["prompt"], nl_prompt)
+            self.assertEqual(fake_calls[2]["negative_prompt"], it_neg)
+            self.assertIn(pose_prompt, fake_calls[3]["prompt"])
+            self.assertIn(vn_neg, fake_calls[3]["negative_prompt"])
 
-            self.assertIn("Nguyễn Trãi", fake_calls[0]["prompt"])
-            self.assertIn("Trưng Trắc", fake_calls[2]["prompt"])
-            self.assertIn("Jeanne d'Arc", fake_calls[3]["prompt"])
-            self.assertIn("victory celebration pose", fake_calls[3]["prompt"])
-
-            # Non-English rejections happen BEFORE loading pipeline or invoking provider
+            # Ordinary safety bounds still block BEFORE loading pipeline
             calls_before = len(fake_calls)
             loads_before = len(load_calls)
-            with self.assertRaises(PromptLanguageError):
-                engine.generate_concept(
-                    prompt="nhân vật cầm kiếm đứng trên nền trắng",
-                    negative_prompt=neg_prompt,
-                )
-            with self.assertRaises(PromptLanguageError):
+            with self.assertRaises(ValueError):
+                engine.generate_concept(prompt="bad\x00prompt", negative_prompt="")
+            with self.assertRaises(ValueError):
                 engine.generate_inpaint(
                     original_png=sample_png,
                     mask_box=(16, 16, 48, 48),
-                    prompt="golden belt buckle",
-                    negative_prompt="mờ nhòe, cắt chân",
+                    prompt="golden belt",
+                    negative_prompt="x" * (MAX_PROMPT_CHARS + 1),
                 )
-            with self.assertRaises(PromptLanguageError):
+            with self.assertRaises(ValueError):
                 engine.generate_pose(
                     master_png=sample_png,
-                    prompt="guerrero con espada",
+                    prompt="   ",
                     action="attack",
-                    negative_prompt=neg_prompt,
                 )
             self.assertEqual(len(fake_calls), calls_before)
             self.assertEqual(len(load_calls), loads_before)
@@ -597,7 +537,7 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"Job {job_id} did not finish within {timeout_s}s")
 
-    def test_backend_create_regenerate_inpaint_pose_and_replay_preserves_legacy_metadata(self) -> None:
+    def test_backend_unicode_passthrough_safety_checks_and_legacy_replay_without_override(self) -> None:
         sample_png = _make_rgba_png()
         with tempfile.TemporaryDirectory() as tmp, _FakeWorkerServer(sample_png) as fake_worker:
             app = create_app(data_dir=Path(tmp) / "data", gpu_worker_url=fake_worker.url)
@@ -605,105 +545,97 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             proj_resp = client.post(
                 "/api/projects",
                 json={
-                    "project_id": "p_en",
-                    "name": "English Prompt Gate",
+                    "project_id": "p_uni",
+                    "name": "Multilingual Verbatim Gate",
                     "style_guide_id": "cel_shading_v1",
-                    "style_keywords": "flat cel-shaded 2D mobile game sprite",
+                    "style_keywords": "",
                     "cell_size": 256,
                 },
             )
             self.assertEqual(proj_resp.status_code, 201)
 
-            # 1. Reject non-English prompt & negative prompt BEFORE queuing or calling worker
-            bad_job = client.post(
-                "/api/projects/p_en/jobs",
-                json={
-                    "job_type": "concept",
-                    "prompt": "Tướng quân Lý Thường Kiệt cầm kiếm trên nền trắng",
-                    "negative_prompt": "blurry, lowres",
-                },
+            # 1. Ordinary safety checks still return HTTP 400 with 0 worker calls
+            bad_nul = client.post(
+                "/api/projects/p_uni/jobs",
+                json={"job_type": "concept", "prompt": "hero\x00bad", "negative_prompt": ""},
             )
-            self.assertEqual(bad_job.status_code, 400)
-            self.assertIn("English", bad_job.json()["detail"])
+            self.assertEqual(bad_nul.status_code, 400)
+            bad_len = client.post(
+                "/api/projects/p_uni/jobs",
+                json={"job_type": "concept", "prompt": "a" * (MAX_PROMPT_CHARS + 1), "negative_prompt": ""},
+            )
+            self.assertEqual(bad_len.status_code, 400)
             self.assertEqual(len(fake_worker.requests), 0)
 
-            bad_neg = client.post(
-                "/api/projects/p_en/jobs",
-                json={
-                    "job_type": "concept",
-                    "prompt": "full-body 2D sprite of Lý Thường Kiệt in bronze armor",
-                    "negative_prompt": "mờ nhòe, mất chân, chữ ký",
-                },
-            )
-            self.assertEqual(bad_neg.status_code, 400)
-            self.assertIn("negative_prompt", bad_neg.json()["detail"])
-            self.assertEqual(len(fake_worker.requests), 0)
-
-            # 2. Valid create (with Vietnamese proper name allowed)
+            # 2. Vietnamese prompt & negative_prompt pass verbatim on create
+            vn_prompt = "Tướng quân Lý Thường Kiệt cầm kiếm mặc giáp đồng"
+            vn_neg = "mờ nhòe, mất chân, chữ ký"
             r_create = client.post(
-                "/api/projects/p_en/jobs",
+                "/api/projects/p_uni/jobs",
                 json={
                     "job_type": "concept",
-                    "prompt": "full-body 2D sprite of Lý Thường Kiệt in bronze armor",
-                    "negative_prompt": "blurry, watermark, cropped feet",
+                    "prompt": vn_prompt,
+                    "negative_prompt": vn_neg,
                     "seed": 100,
                 },
             )
             self.assertEqual(r_create.status_code, 202)
             done_create = self._wait_job(client, r_create.json()["job_id"])
-            self.assertEqual(done_create["status"], "succeeded")
+            self.assertEqual(done_create["status"], "succeeded", done_create.get("error_message"))
+            self.assertEqual(fake_worker.requests[-1]["body"]["prompt"], vn_prompt)
+            self.assertEqual(fake_worker.requests[-1]["body"]["negative_prompt"], vn_neg)
+
             master_draft_id = done_create["result_asset_id"]
             approve_resp = client.post(f"/api/assets/{master_draft_id}/approve")
             self.assertEqual(approve_resp.status_code, 200)
             master_id = approve_resp.json()["asset_id"]
 
-            # 3. Valid inpaint
+            # 3. Italian/Dutch inpaint passes verbatim
+            it_prompt = "emblema dorato sul petto"
+            nl_neg = "wazig, afgesneden voeten"
             r_inpaint = client.post(
-                "/api/projects/p_en/jobs",
+                "/api/projects/p_uni/jobs",
                 json={
                     "job_type": "inpaint",
                     "source_asset_id": master_id,
                     "mask_box": [16, 16, 48, 48],
-                    "prompt": "ornate golden belt buckle for Lý Thường Kiệt",
-                    "negative_prompt": "blurry, watermark",
+                    "prompt": it_prompt,
+                    "negative_prompt": nl_neg,
                     "seed": 101,
                 },
             )
             self.assertEqual(r_inpaint.status_code, 202)
             self.assertEqual(self._wait_job(client, r_inpaint.json()["job_id"])["status"], "succeeded")
+            self.assertEqual(fake_worker.requests[-1]["body"]["prompt"], it_prompt)
+            self.assertEqual(fake_worker.requests[-1]["body"]["negative_prompt"], nl_neg)
 
-            # 4. Valid pose
+            # 4. CJK pose passes verbatim
+            cjk_prompt = "手持长剑的将军角色立绘"
+            cjk_neg = "模糊, 水印"
             r_pose = client.post(
-                "/api/projects/p_en/jobs",
+                "/api/projects/p_uni/jobs",
                 json={
                     "job_type": "pose",
                     "master_asset_id": master_id,
                     "action": "attack",
-                    "prompt": "General Lý Thường Kiệt in bronze armor",
-                    "negative_prompt": "blurry, watermark",
+                    "prompt": cjk_prompt,
+                    "negative_prompt": cjk_neg,
                     "seed": 102,
                 },
             )
             self.assertEqual(r_pose.status_code, 202)
             done_pose = self._wait_job(client, r_pose.json()["job_id"])
             self.assertEqual(done_pose["status"], "succeeded", done_pose.get("error_message"))
+            self.assertEqual(fake_worker.requests[-1]["body"]["prompt"], cjk_prompt)
+            self.assertEqual(fake_worker.requests[-1]["body"]["negative_prompt"], cjk_neg)
 
-            # Verify every outgoing payload sent to the fake worker is valid English with proper name intact
-            self.assertEqual(len(fake_worker.requests), 3)
-            for req in fake_worker.requests:
-                enforce_english_model_prompts(
-                    prompt=req["body"]["prompt"],
-                    negative_prompt=req["body"].get("negative_prompt", ""),
-                )
-                self.assertIn("Lý Thường Kiệt", req["body"]["prompt"])
-
-            # 5. Preserve original legacy PNG & JSON metadata containing Vietnamese prompts
-            legacy_vn_prompt = "Tướng quân Lý Thường Kiệt cầm kiếm mặc giáp đồng"
+            # 5. Legacy Vietnamese PNG + exported manifest JSON: replay with NO English override
+            legacy_vn_prompt = "Tướng quân Lý Thường Kiệt cưỡi ngựa cầm trường kiếm"
             legacy_png = _make_legacy_v1_png(legacy_vn_prompt, legacy_vn_prompt)
             legacy_sha = hashlib.sha256(legacy_png).hexdigest()
 
             r_import = client.post(
-                "/api/projects/p_en/assets/import",
+                "/api/projects/p_uni/assets/import",
                 json={
                     "kind": "concept",
                     "prompt_raw": legacy_vn_prompt,
@@ -718,8 +650,7 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             legacy_asset = r_import.json()
             legacy_id = legacy_asset["asset_id"]
 
-            # Approve and export the legacy asset BEFORE replay so we can verify
-            # the old export manifest JSON and exported PNG hashes remain unchanged.
+            # Approve & export legacy asset BEFORE replay to verify old manifest & PNG hashes
             legacy_approve = client.post(f"/api/assets/{legacy_id}/approve")
             self.assertEqual(legacy_approve.status_code, 200)
             legacy_approved_id = legacy_approve.json()["asset_id"]
@@ -731,49 +662,23 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             png_export_before = client.get(f"/api/exports/{legacy_export_id}/png").content
             manifest_sha_before = hashlib.sha256(manifest_before).hexdigest()
             png_export_sha_before = hashlib.sha256(png_export_before).hexdigest()
-            self.assertEqual(manifest_sha_before, export_info["manifest_sha256"])
-            self.assertEqual(png_export_sha_before, export_info["png_sha256"])
 
-            # Original PNG blob and legacy metadata are preserved verbatim
-            blob_resp = client.get(f"/api/assets/{legacy_id}/blob")
-            self.assertEqual(blob_resp.status_code, 200)
-            self.assertEqual(hashlib.sha256(blob_resp.content).hexdigest(), legacy_sha)
-            parsed_legacy = read_png_provenance(blob_resp.content)
-            self.assertIsNotNone(parsed_legacy)
-            self.assertEqual(parsed_legacy["effective_prompts"]["prompt_sent"], legacy_vn_prompt)
-            self.assertEqual(legacy_asset["prompt_raw"], legacy_vn_prompt)
-
-            # Replay WITHOUT English override -> HTTP 400 asking for English rewrite, 0 worker calls
+            # Replay with NO English override ({}) MUST SUCCEED and dispatch exact Vietnamese prompt verbatim!
             calls_before_replay = len(fake_worker.requests)
-            r_replay_blocked = client.post(f"/api/assets/{legacy_id}/replay", json={})
-            self.assertEqual(r_replay_blocked.status_code, 400)
-            self.assertIn("rewrite", r_replay_blocked.json()["detail"].lower())
-            self.assertEqual(len(fake_worker.requests), calls_before_replay)
-
-            # Replay WITH English override (keeping proper name) -> succeeds!
-            r_replay_ok = client.post(
-                f"/api/assets/{legacy_id}/replay",
-                json={
-                    "prompt_override": "full-body 2D sprite of General Lý Thường Kiệt holding a sword in bronze armor",
-                    "negative_prompt_override": "blurry, cropped feet, watermark",
-                },
-            )
-            self.assertEqual(r_replay_ok.status_code, 202)
-            done_replay = self._wait_job(client, r_replay_ok.json()["job_id"])
-            self.assertEqual(done_replay["status"], "succeeded")
+            r_replay = client.post(f"/api/assets/{legacy_id}/replay", json={})
+            self.assertEqual(r_replay.status_code, 202)
+            done_replay = self._wait_job(client, r_replay.json()["job_id"])
+            self.assertEqual(done_replay["status"], "succeeded", done_replay.get("error_message"))
             self.assertEqual(len(fake_worker.requests), calls_before_replay + 1)
-            replay_payload = fake_worker.requests[-1]["body"]
-            enforce_english_model_prompts(
-                prompt=replay_payload["prompt"],
-                negative_prompt=replay_payload.get("negative_prompt", ""),
-            )
-            self.assertIn("Lý Thường Kiệt", replay_payload["prompt"])
-            self.assertEqual(replay_payload["negative_prompt"], "blurry, cropped feet, watermark")
+            self.assertEqual(fake_worker.requests[-1]["body"]["prompt"], legacy_vn_prompt)
 
-            # Original legacy PNG blob, DB metadata, AND old export manifest JSON + PNG hashes STILL untouched after replay
+            # Original legacy PNG blob, parsed provenance, DB metadata, AND old export manifest JSON + PNG hashes remain untouched
             blob_after = client.get(f"/api/assets/{legacy_id}/blob").content
             self.assertEqual(hashlib.sha256(blob_after).hexdigest(), legacy_sha)
-            assets_list = client.get("/api/projects/p_en/assets").json()["assets"]
+            parsed_legacy = read_png_provenance(blob_after)
+            self.assertIsNotNone(parsed_legacy)
+            self.assertEqual(parsed_legacy["effective_prompts"]["prompt_sent"], legacy_vn_prompt)
+            assets_list = client.get("/api/projects/p_uni/assets").json()["assets"]
             orig_row = next(a for a in assets_list if a["asset_id"] == legacy_id)
             self.assertEqual(orig_row["prompt_raw"], legacy_vn_prompt)
             manifest_after = client.get(f"/api/exports/{legacy_export_id}/manifest").content
@@ -783,10 +688,9 @@ class BackendAndBatchFlowTests(unittest.TestCase):
             manifest_json_after = json.loads(manifest_after.decode("utf-8"))
             self.assertEqual(manifest_json_after["provenance"]["prompt_raw"], legacy_vn_prompt)
 
-    def test_batch_d4_benchmark_enforces_english_before_worker_dispatch(self) -> None:
+    def test_batch_d4_benchmark_dispatches_english_defaults_and_enforces_safety_bounds(self) -> None:
         sample_png = _make_rgba_png((128, 128))
         with tempfile.TemporaryDirectory() as tmp, _FakeWorkerServer(sample_png) as fake_worker:
-            # Built-in English cases dispatch cleanly and every outgoing payload is English
             with patch("workers.benchmark_d4_pilot.D4_BENCHMARK_CASES", D4_BENCHMARK_CASES[:1]):
                 run_d4_benchmark(
                     worker_url=fake_worker.url,
@@ -794,26 +698,24 @@ class BackendAndBatchFlowTests(unittest.TestCase):
                     seed=42,
                     target_cell_px=64,
                 )
-            self.assertEqual(len(fake_worker.requests), 3)  # concept + inpaint + pose
+            self.assertEqual(len(fake_worker.requests), 3)
             for req in fake_worker.requests:
-                enforce_english_model_prompts(
-                    prompt=req["body"]["prompt"],
-                    negative_prompt=req["body"].get("negative_prompt", ""),
-                )
+                self.assertTrue(req["body"]["prompt"].isascii())
+                self.assertTrue(req["body"].get("negative_prompt", "").isascii())
 
-            # Non-English batch case fails BEFORE any HTTP /generate/* call to worker
+            # Ordinary safety check (NUL byte) blocks BEFORE worker dispatch
             calls_before = len(fake_worker.requests)
             bad_cases = [
                 {
                     "style": "cel_shading",
-                    "label": "Bad non-English case",
-                    "prompt": "Chiến binh cầm kiếm đứng trên nền trắng",
-                    "inpaint_prompt": "golden emblem on chest",
+                    "label": "NUL safety case",
+                    "prompt": "hero\x00bad",
+                    "inpaint_prompt": "golden emblem",
                     "pose_action": "attack",
                 }
             ]
             with patch("workers.benchmark_d4_pilot.D4_BENCHMARK_CASES", bad_cases):
-                with self.assertRaises(PromptLanguageError):
+                with self.assertRaises(ValueError):
                     run_d4_benchmark(
                         worker_url=fake_worker.url,
                         out_dir=Path(tmp) / "bad",

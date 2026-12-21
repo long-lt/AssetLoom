@@ -50,7 +50,7 @@ from backend.hardware_advisor import (  # noqa: E402
     probe_hardware,
     recommend_models,
 )
-from backend.prompt_policy import enforce_english_model_prompts  # noqa: E402
+from backend.prompt_policy import validate_model_prompts  # noqa: E402
 
 DEFAULT_WORKER_PORT = 18770
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
@@ -105,7 +105,7 @@ def build_action_pose_prompt(
     negative_prompt: str = "",
 ) -> Tuple[str, str]:
     """Build action-accurate positive and negative prompts without hardcoding sword lunges onto non-attack poses."""
-    valid_prompt, valid_neg = enforce_english_model_prompts(
+    valid_prompt, valid_neg = validate_model_prompts(
         prompt=prompt,
         negative_prompt=negative_prompt,
         context="pose",
@@ -123,7 +123,7 @@ def build_action_pose_prompt(
         f"{valid_prompt}, keep exact same character identity, colors and outfit"
     )
     neg = f"{neg_desc}, {valid_neg}".strip(", ")
-    return enforce_english_model_prompts(prompt=pos, negative_prompt=neg, context="pose")
+    return validate_model_prompts(prompt=pos, negative_prompt=neg, context="pose")
 
 
 def check_ai_runtime() -> Dict[str, Any]:
@@ -391,7 +391,7 @@ class DiffusersEngine:
         steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = enforce_english_model_prompts(
+        prompt, negative_prompt = validate_model_prompts(
             prompt=prompt, negative_prompt=negative_prompt, context="diffusers_concept"
         )
         with self._lock:
@@ -459,7 +459,7 @@ class DiffusersEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = enforce_english_model_prompts(
+        prompt, negative_prompt = validate_model_prompts(
             prompt=prompt, negative_prompt=negative_prompt, context="diffusers_inpaint"
         )
         with self._lock:
@@ -861,7 +861,7 @@ class ComfyUILocalEngine:
         steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = enforce_english_model_prompts(
+        prompt, negative_prompt = validate_model_prompts(
             prompt=prompt, negative_prompt=negative_prompt, context="comfyui_concept"
         )
         with self._lock:
@@ -936,7 +936,7 @@ class ComfyUILocalEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
     ) -> Dict[str, Any]:
-        prompt, negative_prompt = enforce_english_model_prompts(
+        prompt, negative_prompt = validate_model_prompts(
             prompt=prompt, negative_prompt=negative_prompt, context="comfyui_inpaint"
         )
         with self._lock:

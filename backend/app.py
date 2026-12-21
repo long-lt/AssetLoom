@@ -43,9 +43,8 @@ from backend.phase4_6 import (
     pack_animation_atlas,
 )
 from backend.prompt_policy import (
-    PromptLanguageError,
-    enforce_english_model_prompts,
     prepare_replay_prompts,
+    validate_model_prompts,
 )
 from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
 from backend.storage import AssetLoomStore, SAFE_ID_RE, verify_outside_mask_preserved
@@ -318,7 +317,7 @@ def create_app(
                 if project["style_keywords"]
                 else req.prompt
             )
-            prompt_sent, neg_sent = enforce_english_model_prompts(
+            prompt_sent, neg_sent = validate_model_prompts(
                 prompt=prompt_sent,
                 negative_prompt=req.negative_prompt,
                 context=req.job_type,
@@ -1061,11 +1060,11 @@ def create_app(
 
     @app.post("/api/assets/{asset_id}/replay", status_code=202)
     def replay_asset(asset_id: str, body: Optional[ReplayRequest] = None) -> Dict[str, Any]:
-        """Replay/regenerate an asset from its PNG or DB provenance while enforcing English prompts.
+        """Replay/regenerate an asset from its PNG or DB provenance verbatim.
 
-        Original asset PNG and JSON metadata remain untouched. If legacy metadata
-        contains non-English prompts, returns HTTP 400 requesting an English rewrite
-        via `prompt_override` / `negative_prompt_override`.
+        Original asset PNG, DB, and export manifest metadata remain untouched.
+        Legacy prompts in any language replay verbatim without requiring an override;
+        optional `prompt_override` / `negative_prompt_override` are also supported.
         """
         req = body or ReplayRequest()
         if req.style not in SUPPORTED_STYLES:
@@ -1102,12 +1101,12 @@ def create_app(
                 if proj["style_keywords"] and req.prompt_override is not None
                 else replay_prompt
             )
-            enforce_english_model_prompts(
+            validate_model_prompts(
                 prompt=effective_prompt,
                 negative_prompt=replay_neg,
                 context="replay",
             )
-        except PromptLanguageError as exc:
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         gen_meta = prov_source.get("generation") if isinstance(prov_source.get("generation"), dict) else {}
@@ -1162,18 +1161,12 @@ def create_app(
             else body.prompt
         )
         try:
-            enforce_english_model_prompts(
+            validate_model_prompts(
                 prompt=effective_prompt,
                 negative_prompt=body.negative_prompt,
                 context=body.job_type,
             )
-            if body.job_type == "pose" and body.action:
-                enforce_english_model_prompts(
-                    prompt=f"{body.action} action pose, {effective_prompt}",
-                    negative_prompt=body.negative_prompt,
-                    context="pose",
-                )
-        except PromptLanguageError as exc:
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         job = store.create_job(
             project_id,

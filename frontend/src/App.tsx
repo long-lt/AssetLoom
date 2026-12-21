@@ -518,19 +518,19 @@ export default function App() {
               <div className="mt-3 space-y-2.5 text-xs">
                 <div>
                   <label className="block text-slate-400">
-                    Prompt (English required · proper names like Lý Thường Kiệt allowed)
+                    Prompt
                   </label>
                   <textarea
                     rows={2}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
-                    placeholder="English prompt for image model (e.g. Vietnamese general Lý Thường Kiệt in teal and bronze armor)"
+                    placeholder="Enter prompt (any language supported)"
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 p-2 text-slate-100"
                   />
                 </div>
                 <div>
                   <label className="block text-slate-400">
-                    Negative Prompt (English required)
+                    Negative Prompt
                   </label>
                   <input
                     value={negativePrompt}
