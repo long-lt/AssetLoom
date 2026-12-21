@@ -329,6 +329,15 @@ def create_app(
                     seed=int(res["seed"]),
                     provider=str(res["provider"]),
                     model=str(res["model"]),
+                    generation_params={
+                        "negative_prompt": res.get("negative_prompt", req.negative_prompt),
+                        "sampler": res.get("sampler"),
+                        "scheduler": res.get("scheduler"),
+                        "steps": res.get("steps", req.steps),
+                        "cfg": res.get("cfg"),
+                        "precision": res.get("precision"),
+                        "workflow_version": res.get("workflow_version", "concept_v1"),
+                    },
                 )
             elif req.job_type == "pose":
                 if not req.master_asset_id or not req.action:
@@ -378,7 +387,7 @@ def create_app(
                     kind="pose",
                     png_bytes=pose_png,
                     prompt_raw=req.prompt,
-                    prompt_sent=prompt_sent,
+                    prompt_sent=res.get("pose_prompt_used") or prompt_sent,
                     seed=int(res["seed"]),
                     provider=str(res["provider"]),
                     model=str(res["model"]),
@@ -387,6 +396,17 @@ def create_app(
                     action=req.action,
                     master_rev=master["master_rev"],
                     master_sha256=master["master_sha256"],
+                    generation_params={
+                        "negative_prompt": res.get("negative_prompt", req.negative_prompt),
+                        "sampler": res.get("sampler"),
+                        "scheduler": res.get("scheduler"),
+                        "steps": res.get("steps", req.steps),
+                        "cfg": res.get("cfg"),
+                        "precision": res.get("precision"),
+                        "workflow_version": res.get("workflow_version", "pose_v2"),
+                        "pose_conditioning": res.get("pose_conditioning"),
+                        "identity_adapter": res.get("identity_adapter"),
+                    },
                 )
             else:
                 has_box = bool(req.mask_box and len(req.mask_box) == 4)
@@ -444,6 +464,15 @@ def create_app(
                     feather_px=req.feather_px,
                     master_rev=src["master_rev"],
                     master_sha256=src["master_sha256"],
+                    generation_params={
+                        "negative_prompt": res.get("negative_prompt", req.negative_prompt),
+                        "sampler": res.get("sampler"),
+                        "scheduler": res.get("scheduler"),
+                        "steps": res.get("steps", req.steps),
+                        "cfg": res.get("cfg"),
+                        "precision": res.get("precision"),
+                        "workflow_version": res.get("workflow_version", "inpaint_v2"),
+                    },
                 )
             done = store.update_job(job_id, status="succeeded", result_asset_id=asset["asset_id"])
             broker.publish("job_updated", done)
@@ -722,6 +751,7 @@ def create_app(
                 feather_px=body.feather_px,
                 master_rev=src["master_rev"],
                 master_sha256=src["master_sha256"],
+                generation_params={"workflow_version": "cpu_recolor_v1"},
             )
             broker.publish("asset_created", asset)
             return asset
@@ -755,6 +785,7 @@ def create_app(
                 parent_version_id=src["asset_id"],
                 master_rev=src["master_rev"],
                 master_sha256=src["master_sha256"],
+                generation_params={"workflow_version": "cpu_cutout_v1"},
             )
             broker.publish("asset_created", asset)
             return asset

@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections import deque
 import io
 import json
+from pathlib import Path
+import re
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -20,6 +22,140 @@ from PIL import Image, ImageDraw, ImageFilter, PngImagePlugin
 
 
 PROVENANCE_PNG_KEY = "assetloom_provenance"
+PROVENANCE_SCHEMA_V2 = "assetloom-provenance-v2"
+PROVENANCE_SCHEMA_V1_LEGACY = "assetloom-provenance-v1-legacy"
+
+_SENSITIVE_KEY_TOKENS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "authorization",
+    "bearer",
+    "cookie",
+    "credential",
+)
+_SAFE_MODEL_EXTS = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".onnx", ".gguf"}
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]{6,}")
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:hf_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z\-_]{16,})\b"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api_key|apikey|token|secret|password|passwd|auth_token)\s*([:=])\s*([^\s,;\"']+)"
+)
+_FILE_URI_RE = re.compile(r"(?i)file://[^\s\"',;)\]}]+")
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"',;)\]}]+")
+_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"',;)\]}]+")
+_POSIX_PRIVATE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])/(?:Users|home|root|tmp|var|etc|opt|mnt|Volumes|private|proc|sys)/[^\s\"',;)\]}]+"
+)
+
+
+def _redact_path_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    tail = raw.rstrip(".,;:)]}")
+    suffix_punct = raw[len(tail) :]
+    name = Path(tail.replace("\\", "/")).name
+    if Path(name).suffix.lower() in _SAFE_MODEL_EXTS:
+        return f"{name}{suffix_punct}"
+    return f"[REDACTED_PATH]{suffix_punct}"
+
+
+def sanitize_provenance_text(text: str) -> str:
+    """Strip auth tokens and absolute private filesystem paths from provenance strings."""
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _FILE_URI_RE.sub("[REDACTED_PATH]", cleaned)
+    cleaned = _UNC_PATH_RE.sub(_redact_path_match, cleaned)
+    cleaned = _WIN_ABS_PATH_RE.sub(_redact_path_match, cleaned)
+    cleaned = _POSIX_PRIVATE_PATH_RE.sub(_redact_path_match, cleaned)
+    return cleaned
+
+
+def sanitize_provenance_data(value: Any) -> Any:
+    """Recursively sanitize provenance payloads so no tokens or absolute private paths leak."""
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            low = key_str.lower()
+            if any(tok in low for tok in _SENSITIVE_KEY_TOKENS):
+                continue
+            out[key_str] = sanitize_provenance_data(v)
+        return out
+    if isinstance(value, list):
+        return [sanitize_provenance_data(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize_provenance_data(item) for item in value]
+    if isinstance(value, Path):
+        return sanitize_provenance_text(str(value))
+    if isinstance(value, str):
+        return sanitize_provenance_text(value)
+    return value
+
+
+def build_replay_provenance(
+    *,
+    prompt_raw: str,
+    prompt_sent: str,
+    negative_prompt: str = "",
+    seed: int = 0,
+    sampler: Optional[str] = None,
+    scheduler: Optional[str] = None,
+    steps: Optional[int] = None,
+    cfg: Optional[float] = None,
+    width: int,
+    height: int,
+    model: str,
+    provider: str,
+    precision: Optional[str] = None,
+    workflow_version: str = "assetloom_workflow_v1",
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a versioned, privacy-sanitized v2 PNG provenance payload for generation replay.
+
+    Explicitly distinguishes best-effort parameter replay from pixel-identical
+    reproduction (cross-GPU/driver nondeterminism).
+    """
+    payload: Dict[str, Any] = {
+        "schema_version": PROVENANCE_SCHEMA_V2,
+        "reproducibility": {
+            "mode": "replay_parameters",
+            "pixel_identical_guaranteed": False,
+            "note": (
+                "Replay metadata records effective generation parameters for best-effort "
+                "reproduction; hardware, driver, and runtime nondeterminism mean replay is "
+                "not guaranteed to be pixel-identical to this exported image."
+            ),
+        },
+        "effective_prompts": {
+            "prompt_raw": prompt_raw,
+            "prompt_sent": prompt_sent,
+            "negative_prompt": negative_prompt,
+        },
+        "generation": {
+            "seed": int(seed),
+            "sampler": sampler,
+            "scheduler": scheduler,
+            "steps": int(steps) if steps is not None else None,
+            "cfg": float(cfg) if cfg is not None else None,
+            "dimensions": {"width": int(width), "height": int(height)},
+        },
+        "model": {
+            "id": model,
+            "provider": provider,
+            "precision": precision,
+        },
+        "workflow_version": workflow_version,
+    }
+    if extra:
+        for k, v in extra.items():
+            if k not in payload:
+                payload[k] = v
+    return sanitize_provenance_data(payload)
 
 
 def _binary_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
@@ -188,26 +324,72 @@ def verify_outside_mask_preserved(
 
 
 def embed_png_metadata(png_bytes: bytes, metadata: Dict[str, Any]) -> bytes:
-    """Embed JSON provenance into PNG tEXt chunk without altering RGBA pixels."""
+    """Embed privacy-sanitized UTF-8 JSON provenance into PNG iTXt chunk without altering RGBA pixels."""
     im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    safe_meta = sanitize_provenance_data(metadata)
+    serialized = json.dumps(safe_meta, ensure_ascii=False, sort_keys=True)
     pnginfo = PngImagePlugin.PngInfo()
-    pnginfo.add_text(PROVENANCE_PNG_KEY, json.dumps(metadata, ensure_ascii=False, sort_keys=True))
+    # Use PNG iTXt chunk for lossless UTF-8 round-trip (Vietnamese diacritics, etc.)
+    pnginfo.add_itxt(PROVENANCE_PNG_KEY, serialized)
     buf = io.BytesIO()
     im.save(buf, format="PNG", pnginfo=pnginfo)
     return buf.getvalue()
 
 
 def read_png_metadata(png_bytes: bytes) -> Optional[Dict[str, Any]]:
-    """Extract embedded AssetLoom provenance JSON from PNG tEXt chunk if present."""
+    """Extract embedded AssetLoom provenance JSON from PNG tEXt (v1) or iTXt (v2) chunk."""
     im = Image.open(io.BytesIO(png_bytes))
     raw = im.info.get(PROVENANCE_PNG_KEY)
     if not raw:
         return None
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(str(raw))
         return parsed if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         return None
+
+
+def read_png_provenance(png_bytes: bytes) -> Optional[Dict[str, Any]]:
+    """Read both legacy v1 (tEXt) and versioned v2 (iTXt) PNG provenance into a normalized view."""
+    parsed = read_png_metadata(png_bytes)
+    if parsed is None:
+        return None
+    version = parsed.get("schema_version")
+    if version == PROVENANCE_SCHEMA_V2:
+        out = dict(parsed)
+        out["replay_capable"] = True
+        return out
+    # Legacy v1 provenance (written before versioned replay schema)
+    prov = parsed.get("provenance") if isinstance(parsed.get("provenance"), dict) else {}
+    return {
+        "schema_version": PROVENANCE_SCHEMA_V1_LEGACY,
+        "replay_capable": False,
+        "reproducibility": {
+            "mode": "legacy_v1_metadata_only",
+            "pixel_identical_guaranteed": False,
+            "note": "Legacy v1 PNG provenance without full replay sampler/scheduler/cfg metadata.",
+        },
+        "effective_prompts": {
+            "prompt_raw": prov.get("prompt_raw", ""),
+            "prompt_sent": prov.get("prompt_sent", ""),
+            "negative_prompt": "",
+        },
+        "generation": {
+            "seed": prov.get("seed"),
+            "sampler": None,
+            "scheduler": None,
+            "steps": None,
+            "cfg": None,
+            "dimensions": None,
+        },
+        "model": {
+            "id": prov.get("model"),
+            "provider": prov.get("provider"),
+            "precision": None,
+        },
+        "workflow_version": "legacy_v1",
+        "legacy_raw": parsed,
+    }
 
 
 def _parse_hex_rgb(hex_color: str) -> Tuple[int, int, int]:

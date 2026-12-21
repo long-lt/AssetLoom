@@ -24,7 +24,10 @@ import uuid
 from PIL import Image
 
 from backend.image_ops import (
+    PROVENANCE_SCHEMA_V2,
+    build_replay_provenance,
     embed_png_metadata,
+    sanitize_provenance_data,
     verify_outside_mask_preserved as _verify_mask_ops,
 )
 
@@ -173,6 +176,7 @@ class AssetLoomStore:
                     action TEXT,
                     mask_box_json TEXT,
                     feather_px INTEGER NOT NULL DEFAULT 0,
+                    generation_params_json TEXT,
                     width INTEGER NOT NULL,
                     height INTEGER NOT NULL,
                     file_hash TEXT NOT NULL,
@@ -237,6 +241,8 @@ class AssetLoomStore:
             }
             if "character_id" not in asset_cols:
                 conn.execute("ALTER TABLE asset_versions ADD COLUMN character_id TEXT;")
+            if "generation_params_json" not in asset_cols:
+                conn.execute("ALTER TABLE asset_versions ADD COLUMN generation_params_json TEXT;")
             job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs);").fetchall()}
             if "character_id" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN character_id TEXT;")
@@ -347,6 +353,8 @@ class AssetLoomStore:
         d = dict(row)
         mask_raw = d.pop("mask_box_json")
         d["mask_box"] = json.loads(mask_raw) if mask_raw else None
+        gen_raw = d.pop("generation_params_json", None)
+        d["generation_params"] = json.loads(gen_raw) if gen_raw else {}
         return d
 
     def create_asset_version(
@@ -368,6 +376,7 @@ class AssetLoomStore:
         feather_px: int = 0,
         master_rev: Optional[int] = None,
         master_sha256: Optional[str] = None,
+        generation_params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if kind not in {"concept", "character_master", "edit", "pose"}:
             raise ValueError(f"Invalid asset kind: {kind!r}")
@@ -380,6 +389,7 @@ class AssetLoomStore:
                     resolved_char_id = parent.get("character_id")
             except KeyError:
                 pass
+        safe_gen_params = sanitize_provenance_data(generation_params) if generation_params else {}
         file_hash, width, height = self.write_blob(png_bytes)
         asset_id = f"ast_{uuid.uuid4().hex[:12]}"
         now = utc_now()
@@ -390,8 +400,8 @@ class AssetLoomStore:
                     asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
                     seed, provider, model, master_rev, master_sha256,
                     parent_version_id, reference_frame_id, action, mask_box_json,
-                    feather_px, width, height, file_hash, created_at
-                ) VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    feather_px, generation_params_json, width, height, file_hash, created_at
+                ) VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     asset_id,
@@ -410,6 +420,7 @@ class AssetLoomStore:
                     action,
                     json.dumps(list(mask_box)) if mask_box is not None else None,
                     feather_px,
+                    json.dumps(safe_gen_params, ensure_ascii=False) if safe_gen_params else None,
                     width,
                     height,
                     file_hash,
@@ -503,8 +514,8 @@ class AssetLoomStore:
                     asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
                     seed, provider, model, master_rev, master_sha256,
                     parent_version_id, reference_frame_id, action, mask_box_json,
-                    feather_px, width, height, file_hash, created_at
-                ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    feather_px, generation_params_json, width, height, file_hash, created_at
+                ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
@@ -523,6 +534,9 @@ class AssetLoomStore:
                     src["action"],
                     json.dumps(src["mask_box"]) if src["mask_box"] is not None else None,
                     src["feather_px"],
+                    json.dumps(src.get("generation_params") or {}, ensure_ascii=False)
+                    if src.get("generation_params")
+                    else None,
                     src["width"],
                     src["height"],
                     src["file_hash"],
@@ -703,17 +717,32 @@ class AssetLoomStore:
         png_path = out_dir / f"{asset['asset_id']}.png"
         manifest_path = out_dir / f"{asset['asset_id']}.manifest.json"
 
+        gen_params = asset.get("generation_params") or {}
         provenance = {
             "prompt_raw": asset["prompt_raw"],
             "prompt_sent": asset["prompt_sent"],
+            "negative_prompt": gen_params.get("negative_prompt", ""),
             "seed": asset["seed"],
             "provider": asset["provider"],
             "model": asset["model"],
             "parent_version_id": asset["parent_version_id"],
         }
-        embedded_png = embed_png_metadata(
-            raw,
-            {
+        replay_meta = build_replay_provenance(
+            prompt_raw=asset["prompt_raw"],
+            prompt_sent=asset["prompt_sent"],
+            negative_prompt=str(gen_params.get("negative_prompt", "")),
+            seed=int(asset["seed"]),
+            sampler=gen_params.get("sampler"),
+            scheduler=gen_params.get("scheduler"),
+            steps=gen_params.get("steps"),
+            cfg=gen_params.get("cfg"),
+            width=im.width,
+            height=im.height,
+            model=str(asset["model"]),
+            provider=str(asset["provider"]),
+            precision=gen_params.get("precision"),
+            workflow_version=str(gen_params.get("workflow_version") or f"{asset['provider']}_{asset['kind']}_v1"),
+            extra={
                 "export_id": export_id,
                 "project_id": asset["project_id"],
                 "character_id": asset.get("character_id"),
@@ -724,11 +753,13 @@ class AssetLoomStore:
                 "provenance": provenance,
             },
         )
+        embedded_png = embed_png_metadata(raw, replay_meta)
         rgba_bytes = embedded_png
         png_sha = sha256_bytes(rgba_bytes)
 
         manifest: Dict[str, Any] = {
             "schema": "assetloom-export-v1",
+            "provenance_schema": PROVENANCE_SCHEMA_V2,
             "export_id": export_id,
             "project_id": asset["project_id"],
             "character_id": asset.get("character_id"),
@@ -743,7 +774,14 @@ class AssetLoomStore:
             "pivot": {"x": pivot[0], "y": pivot[1]},
             "file": png_path.name,
             "file_hash": png_sha,
-            "provenance": provenance,
+            "provenance": sanitize_provenance_data(provenance),
+            "replay": {
+                "reproducibility": replay_meta["reproducibility"],
+                "effective_prompts": replay_meta["effective_prompts"],
+                "generation": replay_meta["generation"],
+                "model": replay_meta["model"],
+                "workflow_version": replay_meta["workflow_version"],
+            },
             "exported_at": utc_now(),
         }
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

@@ -15,7 +15,7 @@ import uuid
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from backend.image_ops import embed_png_metadata
+from backend.image_ops import PROVENANCE_SCHEMA_V2, embed_png_metadata
 
 
 DEFAULT_CODE_ANIM_PLANS: Dict[str, Tuple[int, bool, List[Tuple[int, float, float]]]] = {
@@ -179,6 +179,13 @@ def pack_animation_atlas(
     png_bytes = embed_png_metadata(
         raw_buf.getvalue(),
         {
+            "schema_version": PROVENANCE_SCHEMA_V2,
+            "workflow_version": "atlas_packer_v1",
+            "reproducibility": {
+                "mode": "deterministic_pack",
+                "pixel_identical_guaranteed": False,
+                "note": "Atlas packing metadata records layout and pivot parameters for replay.",
+            },
             "atlas_id": atlas_id,
             "project_id": project_id,
             "character_name": character_name,
