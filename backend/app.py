@@ -36,11 +36,16 @@ from backend.hardware_advisor import (
     recommend_models,
     style_from_profile_id,
 )
-from backend.image_ops import cutout_solid_background, recolor_by_palette
+from backend.image_ops import cutout_solid_background, read_png_provenance, recolor_by_palette
 from backend.phase4_6 import (
     export_nine_slice_ui,
     generate_vfx_overlay,
     pack_animation_atlas,
+)
+from backend.prompt_policy import (
+    PromptLanguageError,
+    enforce_english_model_prompts,
+    prepare_replay_prompts,
 )
 from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
 from backend.storage import AssetLoomStore, SAFE_ID_RE, verify_outside_mask_preserved
@@ -215,6 +220,16 @@ class ExportRequest(BaseModel):
     pivot_y: float = Field(default=0.9375, ge=0.0, le=1.0)
 
 
+class ReplayRequest(BaseModel):
+    prompt_override: Optional[str] = None
+    negative_prompt_override: Optional[str] = None
+    seed: Optional[int] = None
+    style: str = "cel_shading"
+    model_id: Optional[str] = None
+    steps: Optional[int] = None
+    strength: float = Field(default=0.55, ge=0.1, le=0.95)
+
+
 def _call_worker_json(
     url: str,
     payload: Optional[Dict[str, Any]] = None,
@@ -303,12 +318,17 @@ def create_app(
                 if project["style_keywords"]
                 else req.prompt
             )
+            prompt_sent, neg_sent = enforce_english_model_prompts(
+                prompt=prompt_sent,
+                negative_prompt=req.negative_prompt,
+                context=req.job_type,
+            )
             if req.job_type == "concept":
                 res = _call_worker_json(
                     f"{worker_url}/generate/concept",
                     {
                         "prompt": prompt_sent,
-                        "negative_prompt": req.negative_prompt,
+                        "negative_prompt": neg_sent,
                         "style": req.style,
                         "seed": req.seed,
                         "model_id": req.model_id,
@@ -366,7 +386,7 @@ def create_app(
                         "pose_skeleton_b64": req.pose_skeleton_b64,
                         "action": req.action,
                         "prompt": prompt_sent,
-                        "negative_prompt": req.negative_prompt,
+                        "negative_prompt": neg_sent,
                         "style": req.style,
                         "seed": req.seed,
                         "strength": req.strength,
@@ -436,7 +456,7 @@ def create_app(
                         "mask_b64": req.mask_b64,
                         "feather_px": req.feather_px,
                         "prompt": prompt_sent,
-                        "negative_prompt": req.negative_prompt,
+                        "negative_prompt": neg_sent,
                         "style": req.style,
                         "seed": req.seed,
                         "model_id": req.model_id,
@@ -1039,6 +1059,95 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
         )
 
+    @app.post("/api/assets/{asset_id}/replay", status_code=202)
+    def replay_asset(asset_id: str, body: Optional[ReplayRequest] = None) -> Dict[str, Any]:
+        """Replay/regenerate an asset from its PNG or DB provenance while enforcing English prompts.
+
+        Original asset PNG and JSON metadata remain untouched. If legacy metadata
+        contains non-English prompts, returns HTTP 400 requesting an English rewrite
+        via `prompt_override` / `negative_prompt_override`.
+        """
+        req = body or ReplayRequest()
+        if req.style not in SUPPORTED_STYLES:
+            raise HTTPException(status_code=400, detail=f"Unsupported style: {req.style}")
+        try:
+            asset = store.get_asset(asset_id)
+            proj = store.get_project(asset["project_id"])
+            raw_png = store.read_blob_verified(asset["file_hash"])
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        png_prov = read_png_provenance(raw_png)
+        gen_params = asset.get("generation_params") or {}
+        prov_source: Dict[str, Any] = png_prov or {
+            "effective_prompts": {
+                "prompt_raw": asset["prompt_raw"],
+                "prompt_sent": asset["prompt_sent"],
+                "negative_prompt": str(gen_params.get("negative_prompt", "")),
+            },
+            "generation": {
+                "seed": asset["seed"],
+                "steps": gen_params.get("steps"),
+            },
+            "model": {"id": asset["model"]},
+        }
+        try:
+            replay_prompt, replay_neg = prepare_replay_prompts(
+                prov_source,
+                prompt_override=req.prompt_override,
+                negative_prompt_override=req.negative_prompt_override,
+            )
+            effective_prompt = (
+                f"{replay_prompt}, {proj['style_keywords']}".strip(", ")
+                if proj["style_keywords"] and req.prompt_override is not None
+                else replay_prompt
+            )
+            enforce_english_model_prompts(
+                prompt=effective_prompt,
+                negative_prompt=replay_neg,
+                context="replay",
+            )
+        except PromptLanguageError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        gen_meta = prov_source.get("generation") if isinstance(prov_source.get("generation"), dict) else {}
+        model_meta = prov_source.get("model") if isinstance(prov_source.get("model"), dict) else {}
+        replay_seed = req.seed if req.seed is not None else int(gen_meta.get("seed") or asset["seed"] or 42)
+        replay_steps = req.steps if req.steps is not None else gen_meta.get("steps")
+        replay_model = req.model_id or model_meta.get("id") or asset.get("model")
+
+        job_type = "concept"
+        if asset["kind"] == "pose" and asset.get("parent_version_id") and asset.get("action"):
+            job_type = "pose"
+        elif asset["kind"] == "edit" and asset.get("parent_version_id") and asset.get("mask_box"):
+            job_type = "inpaint"
+
+        job_req = JobCreateRequest(
+            job_type=job_type,
+            character_id=asset.get("character_id"),
+            prompt=replay_prompt,
+            negative_prompt=replay_neg,
+            style=req.style,
+            seed=replay_seed,
+            model_id=replay_model if replay_model not in {"external", "local_png"} else None,
+            steps=int(replay_steps) if replay_steps is not None else None,
+            source_asset_id=asset.get("parent_version_id") if job_type == "inpaint" else None,
+            master_asset_id=asset.get("parent_version_id") if job_type == "pose" else None,
+            action=asset.get("action") if job_type == "pose" else None,
+            strength=req.strength,
+            mask_box=asset.get("mask_box") if job_type == "inpaint" else None,
+            feather_px=int(asset.get("feather_px") or 0),
+        )
+        job = store.create_job(
+            asset["project_id"],
+            job_req.job_type,
+            {**job_req.model_dump(), "replay_of_asset_id": asset_id},
+            character_id=asset.get("character_id"),
+        )
+        broker.publish("job_updated", job)
+        job_executor.submit(_run_job_background, job["job_id"], proj, job_req)
+        return job
+
     @app.post("/api/projects/{project_id}/jobs", status_code=202)
     def create_job(project_id: str, body: JobCreateRequest) -> Dict[str, Any]:
         if body.style not in SUPPORTED_STYLES:
@@ -1047,6 +1156,25 @@ def create_app(
             proj = store.get_project(project_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        effective_prompt = (
+            f"{body.prompt}, {proj['style_keywords']}".strip(", ")
+            if proj["style_keywords"]
+            else body.prompt
+        )
+        try:
+            enforce_english_model_prompts(
+                prompt=effective_prompt,
+                negative_prompt=body.negative_prompt,
+                context=body.job_type,
+            )
+            if body.job_type == "pose" and body.action:
+                enforce_english_model_prompts(
+                    prompt=f"{body.action} action pose, {effective_prompt}",
+                    negative_prompt=body.negative_prompt,
+                    context="pose",
+                )
+        except PromptLanguageError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         job = store.create_job(
             project_id,
             body.job_type,

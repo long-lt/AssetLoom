@@ -50,6 +50,7 @@ from backend.hardware_advisor import (  # noqa: E402
     probe_hardware,
     recommend_models,
 )
+from backend.prompt_policy import enforce_english_model_prompts  # noqa: E402
 
 DEFAULT_WORKER_PORT = 18770
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
@@ -104,6 +105,11 @@ def build_action_pose_prompt(
     negative_prompt: str = "",
 ) -> Tuple[str, str]:
     """Build action-accurate positive and negative prompts without hardcoding sword lunges onto non-attack poses."""
+    valid_prompt, valid_neg = enforce_english_model_prompts(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        context="pose",
+    )
     act = action.lower().strip()
     pos_desc, neg_desc = ACTION_POSE_DESCRIPTORS.get(
         act,
@@ -114,10 +120,10 @@ def build_action_pose_prompt(
     )
     pos = (
         f"{pos_desc}, wide empty pure white margin around entire full-body figure, "
-        f"{prompt}, keep exact same character identity, colors and outfit"
+        f"{valid_prompt}, keep exact same character identity, colors and outfit"
     )
-    neg = f"{neg_desc}, {negative_prompt}".strip(", ")
-    return pos, neg
+    neg = f"{neg_desc}, {valid_neg}".strip(", ")
+    return enforce_english_model_prompts(prompt=pos, negative_prompt=neg, context="pose")
 
 
 def check_ai_runtime() -> Dict[str, Any]:
@@ -385,6 +391,9 @@ class DiffusersEngine:
         steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
     ) -> Dict[str, Any]:
+        prompt, negative_prompt = enforce_english_model_prompts(
+            prompt=prompt, negative_prompt=negative_prompt, context="diffusers_concept"
+        )
         with self._lock:
             plan = self.resolve_plan(style, model_id=model_id, width=width, height=height, steps=steps)
             pipe, load_s = self._load_pipeline("concept", plan)
@@ -450,6 +459,9 @@ class DiffusersEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
     ) -> Dict[str, Any]:
+        prompt, negative_prompt = enforce_english_model_prompts(
+            prompt=prompt, negative_prompt=negative_prompt, context="diffusers_inpaint"
+        )
         with self._lock:
             seeded_png = infill_masked_region(
                 original_png, mask_box=mask_box, mask_png=mask_png, feather_px=feather_px
@@ -523,6 +535,7 @@ class DiffusersEngine:
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
     ) -> Dict[str, Any]:
+        pose_pos, pose_neg = build_action_pose_prompt(action, prompt, negative_prompt)
         with self._lock:
             master = Image.open(io.BytesIO(master_png)).convert("RGB")
             init_img = master
@@ -541,7 +554,6 @@ class DiffusersEngine:
 
             pose_conditioning = "img2img_only"
             identity_adapter = "img2img_only"
-            pose_pos, pose_neg = build_action_pose_prompt(action, prompt, negative_prompt)
             pose_kwargs: Dict[str, Any] = {
                 "prompt": pose_pos,
                 "image": init_img,
@@ -849,6 +861,9 @@ class ComfyUILocalEngine:
         steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
     ) -> Dict[str, Any]:
+        prompt, negative_prompt = enforce_english_model_prompts(
+            prompt=prompt, negative_prompt=negative_prompt, context="comfyui_concept"
+        )
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
             plan = self.resolve_plan(style, model_id=ckpt, width=width, height=height, steps=steps)
@@ -921,6 +936,9 @@ class ComfyUILocalEngine:
         model_id: Optional[str] = None,
         steps: Optional[int] = None,
     ) -> Dict[str, Any]:
+        prompt, negative_prompt = enforce_english_model_prompts(
+            prompt=prompt, negative_prompt=negative_prompt, context="comfyui_inpaint"
+        )
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
             seeded_png = infill_masked_region(
@@ -1088,6 +1106,7 @@ class ComfyUILocalEngine:
         ip_adapter_weight: Optional[str] = None,
         ip_adapter_scale: float = 0.6,
     ) -> Dict[str, Any]:
+        pose_prompt, pose_negative = build_action_pose_prompt(action, prompt, negative_prompt)
         with self._lock:
             ckpt = self.resolve_checkpoint(model_id)
             requested_cn = controlnet_model or os.environ.get("ASSETLOOM_CONTROLNET_MODEL")
@@ -1106,7 +1125,6 @@ class ComfyUILocalEngine:
             init_img.save(init_buf, format="PNG")
             uploaded = self._upload_image(init_buf.getvalue(), f"pose_master_{seed}.png")
             plan = self.resolve_plan(style, model_id=ckpt, width=init_img.width, height=init_img.height, steps=steps)
-            pose_prompt, pose_negative = build_action_pose_prompt(action, prompt, negative_prompt)
             workflow: Dict[str, Any] = {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
                 "2": {"class_type": "CLIPTextEncode", "inputs": {"text": pose_prompt, "clip": ["1", 1]}},

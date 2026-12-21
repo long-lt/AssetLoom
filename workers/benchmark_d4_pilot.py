@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from backend.image_ops import cutout_solid_background, verify_outside_mask_preserved  # noqa: E402
+from backend.prompt_policy import enforce_english_model_prompts  # noqa: E402
 from backend.qa_metrics import evaluate_asset_qa  # noqa: E402
 
 
@@ -260,6 +261,17 @@ def run_d4_benchmark(
     blockers: List[str] = []
 
     for case in D4_BENCHMARK_CASES:
+        # Enforce English-only boundary on all batch prompts & negative prompts before dispatch
+        enforce_english_model_prompts(
+            prompt=case["prompt"],
+            negative_prompt=D4_NEGATIVE_PROMPT,
+            context=f"batch_concept:{case['style']}",
+        )
+        enforce_english_model_prompts(
+            prompt=f"{case['inpaint_prompt']}, {case['prompt']}",
+            negative_prompt=D4_NEGATIVE_PROMPT,
+            context=f"batch_inpaint:{case['style']}",
+        )
         style = case["style"]
         expected_binding: Optional[Dict[str, Any]] = None
         entry: Dict[str, Any] = {
@@ -534,6 +546,17 @@ def verify_existing_d4_benchmark(
     blockers: List[str] = []
 
     for case in D4_BENCHMARK_CASES:
+        # Enforce English-only boundary on all batch prompts & negative prompts before dispatch
+        enforce_english_model_prompts(
+            prompt=case["prompt"],
+            negative_prompt=D4_NEGATIVE_PROMPT,
+            context=f"batch_concept:{case['style']}",
+        )
+        enforce_english_model_prompts(
+            prompt=f"{case['inpaint_prompt']}, {case['prompt']}",
+            negative_prompt=D4_NEGATIVE_PROMPT,
+            context=f"batch_inpaint:{case['style']}",
+        )
         style = case["style"]
         prev_entry = dict(prior_by_style.get(style) or {})
         full_path = out_dir / f"d4_{style}_full.png"

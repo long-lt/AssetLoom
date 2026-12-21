@@ -25,6 +25,9 @@ export default function App() {
   const [newGpuBudget, setNewGpuBudget] = useState(10);
   const [newReviewBudget, setNewReviewBudget] = useState(5);
   const [prompt, setPrompt] = useState("Vietnamese historical general, painterly 2D mobile game concept");
+  const [negativePrompt, setNegativePrompt] = useState(
+    "backdrop, ground shadow, cropped feet, blurry, watermark, text"
+  );
   const [seed, setSeed] = useState(101);
   const [featherPx, setFeatherPx] = useState(4);
   const [maskSel, setMaskSel] = useState<MaskSelection>({
@@ -197,6 +200,7 @@ export default function App() {
         job_type: jobType,
         character_id: targetCid || undefined,
         prompt,
+        negative_prompt: negativePrompt,
         style: hwStyle,
         seed,
         model_id: selectedModelId || undefined,
@@ -513,12 +517,26 @@ export default function App() {
               </h2>
               <div className="mt-3 space-y-2.5 text-xs">
                 <div>
-                  <label className="block text-slate-400">Prompt</label>
+                  <label className="block text-slate-400">
+                    Prompt (English required · proper names like Lý Thường Kiệt allowed)
+                  </label>
                   <textarea
                     rows={2}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
+                    placeholder="English prompt for image model (e.g. Vietnamese general Lý Thường Kiệt in teal and bronze armor)"
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 p-2 text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400">
+                    Negative Prompt (English required)
+                  </label>
+                  <input
+                    value={negativePrompt}
+                    onChange={(e) => setNegativePrompt(e.target.value)}
+                    placeholder="blurry, cropped feet, extra limbs, watermark, text"
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
