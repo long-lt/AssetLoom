@@ -43,6 +43,8 @@ from backend.phase4_6 import (
     pack_animation_atlas,
 )
 from backend.prompt_policy import (
+    is_pose_negative_wrapped,
+    is_pose_prompt_wrapped,
     prepare_replay_prompts,
     validate_model_prompts,
 )
@@ -1256,6 +1258,18 @@ def create_app(
                     orig_raw_neg = str(cand)
                     break
 
+        pose_action = str(asset.get("action") or "")
+        should_apply_pose_prompt = (
+            job_type != "pose"
+            or req.prompt_override is not None
+            or not is_pose_prompt_wrapped(pose_action, replay_prompt)
+        )
+        should_apply_pose_negative = (
+            job_type != "pose"
+            or req.negative_prompt_override is not None
+            or not is_pose_negative_wrapped(pose_action, replay_neg)
+        )
+
         job = store.create_job(
             asset["project_id"],
             job_req.job_type,
@@ -1271,8 +1285,8 @@ def create_app(
             skip_prompt_translation=already_translated_prompt,
             skip_negative_translation=already_translated_neg,
             append_style_keywords=(req.prompt_override is not None),
-            apply_pose_prompt=(job_type != "pose" or req.prompt_override is not None),
-            apply_pose_negative=(job_type != "pose" or req.negative_prompt_override is not None),
+            apply_pose_prompt=should_apply_pose_prompt,
+            apply_pose_negative=should_apply_pose_negative,
             original_prompt_raw=orig_raw_prompt,
             original_negative_raw=orig_raw_neg,
         )

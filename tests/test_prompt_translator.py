@@ -34,6 +34,7 @@ from backend.prompt_translator import (
     TranslatorError,
     translate_model_prompts,
 )
+from backend.storage import AssetLoomStore
 from workers.gpu_worker import (
     ACTION_POSE_DESCRIPTORS,
     ComfyUILocalEngine,
@@ -1014,6 +1015,144 @@ class ProviderAndReplayTranslationTests(unittest.TestCase):
             self.assertEqual(p_res["prompt_effective"].count(attack_pos_desc), 1)
             self.assertEqual(p_res["negative_prompt"].count(attack_neg_desc), 1)
             self.assertTrue(p_res["prompt_translation"]["applied"])
+
+    def test_legacy_unwrapped_pose_replay_adds_action_once_and_preserves_old_files(self) -> None:
+        sample_png = _make_rgba_png()
+        attack_pos_desc, attack_neg_desc = ACTION_POSE_DESCRIPTORS["attack"]
+
+        with tempfile.TemporaryDirectory() as tmp, _FakeWorkerServer(sample_png) as fake_worker:
+            data_dir = Path(tmp) / "data"
+            app = create_app(
+                data_dir=data_dir,
+                gpu_worker_url=fake_worker.url,
+                prompt_translator=None,
+            )
+            client = TestClient(app)
+            self.assertEqual(
+                client.post(
+                    "/api/projects",
+                    json={
+                        "project_id": "p_legacy_pose",
+                        "name": "Legacy Pose Replay",
+                        "style_guide_id": "cel_shading_v1",
+                        "style_keywords": "",
+                        "cell_size": 256,
+                    },
+                ).status_code,
+                201,
+            )
+            r_m = client.post(
+                "/api/projects/p_legacy_pose/jobs",
+                json={"job_type": "concept", "prompt": "Vietnamese general in bronze armor", "seed": 1},
+            )
+            master_id = self._wait_job(client, r_m.json()["job_id"])["result_asset_id"]
+            approved_master = client.post(f"/api/assets/{master_id}/approve").json()
+
+            # Insert a legacy pose asset whose stored prompt_sent and negative_prompt lack the pose wrapper
+            store = AssetLoomStore(data_dir)
+            legacy_pose = store.create_asset_version(
+                project_id="p_legacy_pose",
+                character_id=approved_master.get("character_id"),
+                kind="pose",
+                png_bytes=sample_png,
+                prompt_raw="Vietnamese general holding sword",
+                prompt_sent="Vietnamese general holding sword",
+                seed=21,
+                provider="legacy_worker",
+                model="test_sdxl.safetensors",
+                parent_version_id=approved_master["asset_id"],
+                action="attack",
+                master_rev=approved_master["master_rev"],
+                master_sha256=approved_master["master_sha256"],
+                generation_params={"negative_prompt": "blurry, watermark", "steps": 12},
+            )
+            legacy_pose_id = legacy_pose["asset_id"]
+            approved_legacy = client.post(f"/api/assets/{legacy_pose_id}/approve").json()
+            exp = client.post(f"/api/assets/{approved_legacy['asset_id']}/export", json={}).json()
+            exp_id = exp["export_id"]
+            png_sha_before = hashlib.sha256(client.get(f"/api/exports/{exp_id}/png").content).hexdigest()
+            manifest_sha_before = hashlib.sha256(client.get(f"/api/exports/{exp_id}/manifest").content).hexdigest()
+
+            # 1. Replay legacy unwrapped pose without overrides -> worker applies action wrapper ONCE to both fields
+            r_rep1 = client.post(f"/api/assets/{legacy_pose_id}/replay", json={})
+            self.assertEqual(r_rep1.status_code, 202)
+            done1 = self._wait_job(client, r_rep1.json()["job_id"])
+            self.assertEqual(done1["status"], "succeeded", done1.get("error_message"))
+            worker_req1 = fake_worker.requests[-1]["body"]
+            self.assertTrue(worker_req1["apply_pose_prompt"])
+            self.assertTrue(worker_req1["apply_pose_negative"])
+
+            rep1_id = done1["result_asset_id"]
+            assets = client.get("/api/projects/p_legacy_pose/assets").json()["assets"]
+            rep1_asset = next(a for a in assets if a["asset_id"] == rep1_id)
+            self.assertEqual(rep1_asset["prompt_raw"], "Vietnamese general holding sword")
+            self.assertIn("Vietnamese general holding sword", rep1_asset["prompt_sent"])
+            self.assertEqual(rep1_asset["prompt_sent"].count(attack_pos_desc), 1)
+            self.assertEqual(rep1_asset["generation_params"]["negative_prompt_raw"], "blurry, watermark")
+            self.assertIn("blurry, watermark", rep1_asset["generation_params"]["negative_prompt"])
+            self.assertEqual(rep1_asset["generation_params"]["negative_prompt"].count(attack_neg_desc), 1)
+
+            # 2. Replay again on the now-wrapped pose without overrides -> confirmed wrapped, NOT duplicated
+            r_rep2 = client.post(f"/api/assets/{rep1_id}/replay", json={})
+            self.assertEqual(r_rep2.status_code, 202)
+            done2 = self._wait_job(client, r_rep2.json()["job_id"])
+            self.assertEqual(done2["status"], "succeeded", done2.get("error_message"))
+            worker_req2 = fake_worker.requests[-1]["body"]
+            self.assertFalse(worker_req2["apply_pose_prompt"])
+            self.assertFalse(worker_req2["apply_pose_negative"])
+
+            rep2_id = done2["result_asset_id"]
+            assets = client.get("/api/projects/p_legacy_pose/assets").json()["assets"]
+            rep2_asset = next(a for a in assets if a["asset_id"] == rep2_id)
+            self.assertEqual(rep2_asset["prompt_raw"], "Vietnamese general holding sword")
+            self.assertEqual(rep2_asset["prompt_sent"], rep1_asset["prompt_sent"])
+            self.assertEqual(rep2_asset["prompt_sent"].count(attack_pos_desc), 1)
+            self.assertEqual(rep2_asset["generation_params"]["negative_prompt_raw"], "blurry, watermark")
+            self.assertEqual(
+                rep2_asset["generation_params"]["negative_prompt"],
+                rep1_asset["generation_params"]["negative_prompt"],
+            )
+            self.assertEqual(rep2_asset["generation_params"]["negative_prompt"].count(attack_neg_desc), 1)
+
+            # 3. Partially wrapped legacy pose (wrapped prompt, unwrapped negative) -> wraps only negative
+            partial_pose = store.create_asset_version(
+                project_id="p_legacy_pose",
+                character_id=approved_master.get("character_id"),
+                kind="pose",
+                png_bytes=sample_png,
+                prompt_raw="Vietnamese general holding sword",
+                prompt_sent=rep1_asset["prompt_sent"],
+                seed=22,
+                provider="legacy_worker",
+                model="test_sdxl.safetensors",
+                parent_version_id=approved_master["asset_id"],
+                action="attack",
+                master_rev=approved_master["master_rev"],
+                master_sha256=approved_master["master_sha256"],
+                generation_params={"negative_prompt": "blurry", "steps": 12},
+            )
+            r_rep3 = client.post(f"/api/assets/{partial_pose['asset_id']}/replay", json={})
+            self.assertEqual(r_rep3.status_code, 202)
+            done3 = self._wait_job(client, r_rep3.json()["job_id"])
+            self.assertEqual(done3["status"], "succeeded", done3.get("error_message"))
+            worker_req3 = fake_worker.requests[-1]["body"]
+            self.assertFalse(worker_req3["apply_pose_prompt"])
+            self.assertTrue(worker_req3["apply_pose_negative"])
+            assets = client.get("/api/projects/p_legacy_pose/assets").json()["assets"]
+            rep3_asset = next(a for a in assets if a["asset_id"] == done3["result_asset_id"])
+            self.assertEqual(rep3_asset["prompt_sent"].count(attack_pos_desc), 1)
+            self.assertEqual(rep3_asset["generation_params"]["negative_prompt"].count(attack_neg_desc), 1)
+            self.assertIn("blurry", rep3_asset["generation_params"]["negative_prompt"])
+
+            # 4. Old exported legacy PNG and manifest JSON remain bit-identical
+            self.assertEqual(
+                hashlib.sha256(client.get(f"/api/exports/{exp_id}/png").content).hexdigest(),
+                png_sha_before,
+            )
+            self.assertEqual(
+                hashlib.sha256(client.get(f"/api/exports/{exp_id}/manifest").content).hexdigest(),
+                manifest_sha_before,
+            )
 
 
 if __name__ == "__main__":

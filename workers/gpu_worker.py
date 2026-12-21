@@ -50,7 +50,15 @@ from backend.hardware_advisor import (  # noqa: E402
     probe_hardware,
     recommend_models,
 )
-from backend.prompt_policy import validate_model_prompts  # noqa: E402
+from backend.prompt_policy import (  # noqa: E402
+    ACTION_POSE_DESCRIPTORS,
+    POSE_PROMPT_IDENTITY_MARKER,
+    POSE_PROMPT_MARGIN_MARKER,
+    is_pose_negative_wrapped,
+    is_pose_prompt_wrapped,
+    pose_action_descriptors,
+    validate_model_prompts,
+)
 from backend.prompt_translator import (  # noqa: E402
     LocalHttpPromptTranslator,
     PromptTranslator,
@@ -59,50 +67,6 @@ from backend.prompt_translator import (  # noqa: E402
 
 DEFAULT_WORKER_PORT = 18770
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
-
-ACTION_POSE_DESCRIPTORS: Dict[str, Tuple[str, str]] = {
-    "idle": (
-        "balanced alert combat-ready idle stance, subtle asymmetric weight shift, weapon or prop held naturally at side",
-        "running, jumping, lying on ground, knocked down, lunging swing",
-    ),
-    "attack": (
-        "dynamic mid-swing attack action pose, lunging forward with weapon striking, asymmetric bent legs and leaning torso",
-        "standing still, static neutral pose, symmetrical standing stance",
-    ),
-    "slash": (
-        "dynamic mid-swing slash action pose, lunging forward with weapon striking, asymmetric bent legs and leaning torso",
-        "standing still, static neutral pose, symmetrical standing stance",
-    ),
-    "skill": (
-        "dramatic signature skill activation pose, channeling power with raised arm or weapon held high, commanding stance",
-        "standing still, passive neutral pose, slouched, knocked down",
-    ),
-    "cast": (
-        "dramatic spellcasting skill pose, channeling energy with raised hands, commanding stance",
-        "standing still, passive neutral pose, slouched, knocked down",
-    ),
-    "hit": (
-        "recoiling backward hit reaction pose, defensive stagger from impact, leaning back with bent knees",
-        "standing still, calm neutral stance, attacking forward",
-    ),
-    "hurt": (
-        "recoiling backward hurt reaction pose, defensive stagger from impact, leaning back with bent knees",
-        "standing still, calm neutral stance, attacking forward",
-    ),
-    "stagger": (
-        "off-balance stagger reaction pose, leaning backward with defensive arms",
-        "standing still, calm neutral stance, attacking forward",
-    ),
-    "victory": (
-        "triumphant victory celebration pose, upright proud heroic posture, raising weapon or hand in salute",
-        "defeated, lying on ground, recoiling, slouched",
-    ),
-    "death": (
-        "defeated collapse pose, dropping to knees and slumping downward, fallen exhausted posture",
-        "standing tall, upright idle stance, jumping, attacking forward",
-    ),
-}
-
 
 def build_action_pose_prompt(
     action: str,
@@ -122,22 +86,15 @@ def build_action_pose_prompt(
         negative_prompt=negative_prompt,
         context="pose",
     )
-    act = action.lower().strip()
-    pos_desc, neg_desc = ACTION_POSE_DESCRIPTORS.get(
-        act,
-        (
-            f"dynamic {action} action pose in motion, expressive readable 2D game silhouette",
-            "static T-pose, frozen symmetrical stance",
-        ),
-    )
-    if not apply_pose_prompt or pos_desc.lower() in valid_prompt.lower():
+    pos_desc, neg_desc = pose_action_descriptors(action)
+    if not apply_pose_prompt or is_pose_prompt_wrapped(action, valid_prompt):
         pos = valid_prompt
     else:
         pos = (
-            f"{pos_desc}, wide empty pure white margin around entire full-body figure, "
-            f"{valid_prompt}, keep exact same character identity, colors and outfit"
+            f"{pos_desc}, {POSE_PROMPT_MARGIN_MARKER}, "
+            f"{valid_prompt}, {POSE_PROMPT_IDENTITY_MARKER}"
         )
-    if not apply_pose_negative or neg_desc.lower() in valid_neg.lower():
+    if not apply_pose_negative or is_pose_negative_wrapped(action, valid_neg):
         neg = valid_neg
     else:
         neg = f"{neg_desc}, {valid_neg}".strip(", ")

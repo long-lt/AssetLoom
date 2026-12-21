@@ -34,6 +34,85 @@ ENGLISH_STYLE_TEMPLATES: Dict[str, str] = {
     "pixel_art": "clean 2D retro pixel-art character concept, crisp edges, limited color palette, flat neutral background",
 }
 
+POSE_PROMPT_MARGIN_MARKER = "wide empty pure white margin around entire full-body figure"
+POSE_PROMPT_IDENTITY_MARKER = "keep exact same character identity, colors and outfit"
+
+ACTION_POSE_DESCRIPTORS: Dict[str, Tuple[str, str]] = {
+    "idle": (
+        "balanced alert combat-ready idle stance, subtle asymmetric weight shift, weapon or prop held naturally at side",
+        "running, jumping, lying on ground, knocked down, lunging swing",
+    ),
+    "attack": (
+        "dynamic mid-swing attack action pose, lunging forward with weapon striking, asymmetric bent legs and leaning torso",
+        "standing still, static neutral pose, symmetrical standing stance",
+    ),
+    "slash": (
+        "dynamic mid-swing slash action pose, lunging forward with weapon striking, asymmetric bent legs and leaning torso",
+        "standing still, static neutral pose, symmetrical standing stance",
+    ),
+    "skill": (
+        "dramatic signature skill activation pose, channeling power with raised arm or weapon held high, commanding stance",
+        "standing still, passive neutral pose, slouched, knocked down",
+    ),
+    "cast": (
+        "dramatic spellcasting skill pose, channeling energy with raised hands, commanding stance",
+        "standing still, passive neutral pose, slouched, knocked down",
+    ),
+    "hit": (
+        "recoiling backward hit reaction pose, defensive stagger from impact, leaning back with bent knees",
+        "standing still, calm neutral stance, attacking forward",
+    ),
+    "hurt": (
+        "recoiling backward hurt reaction pose, defensive stagger from impact, leaning back with bent knees",
+        "standing still, calm neutral stance, attacking forward",
+    ),
+    "stagger": (
+        "off-balance stagger reaction pose, leaning backward with defensive arms",
+        "standing still, calm neutral stance, attacking forward",
+    ),
+    "victory": (
+        "triumphant victory celebration pose, upright proud heroic posture, raising weapon or hand in salute",
+        "defeated, lying on ground, recoiling, slouched",
+    ),
+    "death": (
+        "defeated collapse pose, dropping to knees and slumping downward, fallen exhausted posture",
+        "standing tall, upright idle stance, jumping, attacking forward",
+    ),
+}
+
+
+def pose_action_descriptors(action: str) -> Tuple[str, str]:
+    """Return (positive_descriptor, negative_descriptor) for a pose action."""
+    act = action.lower().strip()
+    return ACTION_POSE_DESCRIPTORS.get(
+        act,
+        (
+            f"dynamic {action} action pose in motion, expressive readable 2D game silhouette",
+            "static T-pose, frozen symmetrical stance",
+        ),
+    )
+
+
+def is_pose_prompt_wrapped(action: str, prompt: str) -> bool:
+    """Return True only when `prompt` is confirmed to already contain the pose action wrapper."""
+    if not prompt or not prompt.strip():
+        return False
+    pos_desc, _ = pose_action_descriptors(action)
+    low = prompt.lower()
+    return (
+        pos_desc.lower() in low
+        and POSE_PROMPT_MARGIN_MARKER in low
+        and POSE_PROMPT_IDENTITY_MARKER in low
+    )
+
+
+def is_pose_negative_wrapped(action: str, negative_prompt: str) -> bool:
+    """Return True only when `negative_prompt` is confirmed to already contain the pose negative text."""
+    if not negative_prompt or not negative_prompt.strip():
+        return False
+    _, neg_desc = pose_action_descriptors(action)
+    return neg_desc.lower() in negative_prompt.lower()
+
 
 def validate_prompt_text(
     text: Optional[str],
