@@ -170,12 +170,12 @@ $pyVerOut = ""
 
 if ($reusingVenv) {
     if (-not (Test-Path $venvPython)) {
-        Write-Error "Reused virtual environment at '$VenvDir' is invalid: missing '$venvPython'. No data in '$DataDir' was deleted. Remove or repair '$VenvDir' manually, or pass a fresh -VenvDir, then retry."
+        Write-Error "[ASSETLOOM_REUSED_VENV_INVALID] Reused virtual environment at '$VenvDir' is invalid: missing '$venvPython'. No data in '$DataDir' was deleted. Remove or repair '$VenvDir' manually, or pass a fresh -VenvDir, then retry."
         exit 1
     }
     $venvCheck = Test-PythonInterpreter -Exe $venvPython
     if (-not $venvCheck.Ok) {
-        Write-Error "Reused virtual environment Python at '$venvPython' failed validation ($($venvCheck.Reason)). No data in '$DataDir' was deleted. Remove or recreate '$VenvDir' manually, or pass a fresh -VenvDir, then retry."
+        Write-Error "[ASSETLOOM_REUSED_VENV_INVALID] Reused virtual environment Python at '$venvPython' failed validation ($($venvCheck.Reason)). No data in '$DataDir' was deleted. Remove or recreate '$VenvDir' manually, or pass a fresh -VenvDir, then retry."
         exit 1
     }
     $pyVerOut = $venvCheck.Version
@@ -254,7 +254,7 @@ if ($needPip) {
             throw ($pipCheck | Out-String).Trim()
         }
     } catch {
-        Write-Error "Reused virtual environment at '$VenvDir' does not have a working pip ($($_.Exception.Message)). No data in '$DataDir' was deleted. Repair or recreate '$VenvDir' manually, then retry."
+        Write-Error "[ASSETLOOM_REUSED_VENV_INVALID] Reused virtual environment at '$VenvDir' does not have a working pip ($($_.Exception.Message)). No data in '$DataDir' was deleted. Repair or recreate '$VenvDir' manually, then retry."
         exit 1
     }
     Write-Host "[Bootstrap] Installing Python backend dependencies from requirements.txt ..."
