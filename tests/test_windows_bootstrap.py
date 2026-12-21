@@ -59,6 +59,88 @@ class TestWindowsBootstrapScript(unittest.TestCase):
         self.assertNotEqual(reject.returncode, 0)
         self.assertIn("non-loopback", (reject.stderr + reject.stdout).lower())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows reused venv validation check")
+    def test_broken_reused_venv_fails_clearly_without_deleting_data(self) -> None:
+        import tempfile
+
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell executable not found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "studio-data"
+            data_dir.mkdir(parents=True)
+            sentinel_db = data_dir / "assetloom.sqlite3"
+            sentinel_note = data_dir / "sentinel.txt"
+            sentinel_db.write_bytes(b"PREEXISTING_SQLITE_SENTINEL")
+            sentinel_note.write_text("Dữ liệu dự án không được phép xóa", encoding="utf-8")
+
+            # Case 1: Reused venv directory exists but is missing Scripts\python.exe
+            empty_venv = root / "broken-venv-missing-exe"
+            empty_venv.mkdir(parents=True)
+            res1 = subprocess.run(
+                [
+                    ps,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(SCRIPT_PATH),
+                    "-SmokeOnly",
+                    "-SkipFrontend",
+                    "-DataDir",
+                    str(data_dir),
+                    "-VenvDir",
+                    str(empty_venv),
+                    "-WorkerPort",
+                    "19771",
+                    "-BackendPort",
+                    "19781",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res1.returncode, 0)
+            combined1 = (res1.stderr + res1.stdout).lower()
+            self.assertIn("reused virtual environment", combined1)
+            self.assertIn("no data", combined1)
+            self.assertEqual(sentinel_db.read_bytes(), b"PREEXISTING_SQLITE_SENTINEL")
+            self.assertEqual(sentinel_note.read_text(encoding="utf-8"), "Dữ liệu dự án không được phép xóa")
+
+            # Case 2: Reused venv has a broken/corrupt Scripts\python.exe
+            corrupt_venv = root / "broken-venv-corrupt-exe"
+            (corrupt_venv / "Scripts").mkdir(parents=True)
+            (corrupt_venv / "Scripts" / "python.exe").write_bytes(b"NOT_A_VALID_PE_EXECUTABLE")
+            res2 = subprocess.run(
+                [
+                    ps,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(SCRIPT_PATH),
+                    "-SmokeOnly",
+                    "-SkipFrontend",
+                    "-DataDir",
+                    str(data_dir),
+                    "-VenvDir",
+                    str(corrupt_venv),
+                    "-WorkerPort",
+                    "19772",
+                    "-BackendPort",
+                    "19782",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            combined2 = (res2.stderr + res2.stdout).lower()
+            self.assertIn("reused virtual environment", combined2)
+            self.assertIn("no data", combined2)
+            self.assertEqual(sentinel_db.read_bytes(), b"PREEXISTING_SQLITE_SENTINEL")
+            self.assertEqual(sentinel_note.read_text(encoding="utf-8"), "Dữ liệu dự án không được phép xóa")
+
 
 if __name__ == "__main__":
     unittest.main()

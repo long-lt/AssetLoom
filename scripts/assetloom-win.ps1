@@ -66,11 +66,6 @@ function Test-PortFree {
 }
 
 function Find-SystemPython {
-    param([string]$PreferredVenvDir)
-    $venvPy = Join-Path $PreferredVenvDir "Scripts\python.exe"
-    if (Test-Path $venvPy) {
-        return @{ Exe = $venvPy; PrefixArgs = @(); FromVenv = $true }
-    }
     $pyLauncher = Get-Command "py" -ErrorAction SilentlyContinue
     if ($pyLauncher) {
         foreach ($verFlag in @("-3.12", "-3.11", "-3")) {
@@ -87,6 +82,29 @@ function Find-SystemPython {
         return @{ Exe = $pythonCmd.Source; PrefixArgs = @(); FromVenv = $false }
     }
     return $null
+}
+
+function Test-PythonInterpreter {
+    param([string]$Exe, [string[]]$PrefixArgs = @())
+    try {
+        $verOut = & $Exe @($PrefixArgs + @("-c", "import sys, sqlite3, json; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")) 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            return @{ Ok = $false; Version = ""; Reason = ($verOut | Out-String).Trim() }
+        }
+        $verText = ($verOut | Select-Object -Last 1).ToString().Trim()
+        $parts = $verText.Split(".")
+        if ($parts.Length -lt 2) {
+            return @{ Ok = $false; Version = $verText; Reason = "Unexpected Python version string: '$verText'" }
+        }
+        $major = [int]$parts[0]
+        $minor = [int]$parts[1]
+        if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 10)) {
+            return @{ Ok = $false; Version = $verText; Reason = "Python 3.10+ is required (found $verText)" }
+        }
+        return @{ Ok = $true; Version = $verText; Reason = "" }
+    } catch {
+        return @{ Ok = $false; Version = ""; Reason = $_.Exception.Message }
+    }
 }
 
 function Invoke-Checked {
@@ -144,23 +162,38 @@ Write-Host "Ports        : Worker=$WorkerPort, Backend=$BackendPort, Frontend=$F
 Write-Host "DataDir      : $DataDir (reused across reruns)"
 Write-Host "VenvDir      : $VenvDir"
 
-# 1. Prerequisites check
-$sysPy = Find-SystemPython -PreferredVenvDir $VenvDir
-if ($null -eq $sysPy) {
-    Write-Error "Python 3.10+ not found in PATH or $VenvDir. Install Python 3.12+ and retry."
-    exit 1
+# 1. Prerequisites check & reused venv validation (before any install or launch)
+$venvPython = Join-Path $VenvDir "Scripts\python.exe"
+$reusingVenv = Test-Path $VenvDir
+$sysPy = $null
+$pyVerOut = ""
+
+if ($reusingVenv) {
+    if (-not (Test-Path $venvPython)) {
+        Write-Error "Reused virtual environment at '$VenvDir' is invalid: missing '$venvPython'. No data in '$DataDir' was deleted. Remove or repair '$VenvDir' manually, or pass a fresh -VenvDir, then retry."
+        exit 1
+    }
+    $venvCheck = Test-PythonInterpreter -Exe $venvPython
+    if (-not $venvCheck.Ok) {
+        Write-Error "Reused virtual environment Python at '$venvPython' failed validation ($($venvCheck.Reason)). No data in '$DataDir' was deleted. Remove or recreate '$VenvDir' manually, or pass a fresh -VenvDir, then retry."
+        exit 1
+    }
+    $pyVerOut = $venvCheck.Version
+    Write-Host "Python (venv): $pyVerOut (validated reused venv)"
+} else {
+    $sysPy = Find-SystemPython
+    if ($null -eq $sysPy) {
+        Write-Error "Python 3.10+ not found in PATH. No data in '$DataDir' was deleted. Install Python 3.12+ and retry."
+        exit 1
+    }
+    $sysCheck = Test-PythonInterpreter -Exe $sysPy.Exe -PrefixArgs $sysPy.PrefixArgs
+    if (-not $sysCheck.Ok) {
+        Write-Error "System Python failed validation ($($sysCheck.Reason)). No data in '$DataDir' was deleted."
+        exit 1
+    }
+    $pyVerOut = $sysCheck.Version
+    Write-Host "Python       : $pyVerOut"
 }
-$pyVerOut = & $sysPy.Exe @($sysPy.PrefixArgs + @("-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')"))
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Failed to query Python version."
-    exit 1
-}
-$pyParts = $pyVerOut.Trim().Split(".")
-if ([int]$pyParts[0] -lt 3 -or ([int]$pyParts[0] -eq 3 -and [int]$pyParts[1] -lt 10)) {
-    Write-Error "Python 3.10+ is required (found $pyVerOut)."
-    exit 1
-}
-Write-Host "Python       : $pyVerOut"
 
 $npmCmd = $null
 if (-not $SkipFrontend) {
@@ -192,10 +225,14 @@ foreach ($item in $portsToCheck) {
 }
 
 # 3. Safe idempotent bootstrap (venv + pip + frontend npm)
-$venvPython = Join-Path $VenvDir "Scripts\python.exe"
-if (-not (Test-Path $venvPython)) {
+if (-not $reusingVenv) {
     Write-Host "[Bootstrap] Creating virtual environment at $VenvDir ..."
     Invoke-Checked -Exe $sysPy.Exe -CommandArgs ($sysPy.PrefixArgs + @("-m", "venv", $VenvDir))
+    $createdCheck = Test-PythonInterpreter -Exe $venvPython
+    if (-not $createdCheck.Ok) {
+        Write-Error "Created virtual environment Python at '$venvPython' failed validation ($($createdCheck.Reason)). No data in '$DataDir' was deleted."
+        exit 1
+    }
 }
 
 $reqFile = Join-Path $RepoRoot "requirements.txt"
@@ -211,6 +248,15 @@ if ($SkipInstall) {
     $needPip = $false
 }
 if ($needPip) {
+    try {
+        $pipCheck = & $venvPython -m pip --version 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw ($pipCheck | Out-String).Trim()
+        }
+    } catch {
+        Write-Error "Reused virtual environment at '$VenvDir' does not have a working pip ($($_.Exception.Message)). No data in '$DataDir' was deleted. Repair or recreate '$VenvDir' manually, then retry."
+        exit 1
+    }
     Write-Host "[Bootstrap] Installing Python backend dependencies from requirements.txt ..."
     Invoke-Checked -Exe $venvPython -CommandArgs @("-m", "pip", "install", "-r", $reqFile)
     Set-Content -Path $reqStampFile -Value $reqHash -NoNewline
@@ -248,7 +294,9 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $DataDir = (Resolve-Path $DataDir).Path
 Write-Host "[Storage] DataDir ready ($DataDir; existing DB reused: $dataExisted)."
 
-# 5. Enforce offline / zero automatic model download policy
+# 5. Enforce UTF-8 and offline / zero automatic model download policy
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 $env:HF_HUB_OFFLINE = "1"
 $env:TRANSFORMERS_OFFLINE = "1"
 $env:HF_HUB_DISABLE_TELEMETRY = "1"
