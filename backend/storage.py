@@ -55,6 +55,27 @@ def normalize_optional_id(raw_id: Optional[str], field_name: str = "character_id
     return val
 
 
+def assert_same_character_lineage(
+    expected_character_id: Optional[str],
+    asset: Dict[str, Any],
+    *,
+    field_name: str = "asset",
+) -> Optional[str]:
+    """Validate that ``asset`` does not conflict with ``expected_character_id``.
+
+    Explicitly preserves valid legacy records where either side has
+    ``character_id is None``. Raises ``ValueError`` when both sides specify
+    different character IDs. Returns the resolved ``character_id`` (if any).
+    """
+    expected_cid = normalize_optional_id(expected_character_id, "character_id")
+    asset_cid = normalize_optional_id(asset.get("character_id"), "character_id")
+    if expected_cid is not None and asset_cid is not None and asset_cid != expected_cid:
+        raise ValueError(
+            f"{field_name} {asset['asset_id']!r} belongs to character {asset_cid!r}, not {expected_cid!r}"
+        )
+    return expected_cid or asset_cid
+
+
 def normalize_hex_palette(palette: Optional[List[str]]) -> List[str]:
     """Validate and canonicalize Character Bible locked_palette hex colors.
 
@@ -883,6 +904,59 @@ class AssetLoomStore:
         d["turnaround_asset_ids"] = json.loads(d.pop("turnaround_ids_json"))
         return d
 
+    def require_approved_character_master(
+        self,
+        asset_id: str,
+        *,
+        project_id: str,
+        character_id: Optional[str] = None,
+        field_name: str = "master_asset_id",
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Validate that ``asset_id`` is an approved ``character_master`` with compatible lineage."""
+        asset = self.get_asset(asset_id)
+        if asset["project_id"] != project_id:
+            raise ValueError(f"{field_name} {asset_id!r} does not belong to project {project_id!r}")
+        if asset["status"] != "approved":
+            raise ValueError(f"{field_name} {asset_id!r} must be an approved character_master")
+        if asset["kind"] != "character_master":
+            raise ValueError(
+                f"{field_name} {asset_id!r} must have kind 'character_master', got {asset['kind']!r}"
+            )
+        effective_cid = assert_same_character_lineage(
+            character_id,
+            asset,
+            field_name=field_name,
+        )
+        return asset, effective_cid
+
+    def require_project_character_asset(
+        self,
+        asset_id: str,
+        *,
+        project_id: str,
+        character_id: Optional[str] = None,
+        require_approved: bool = False,
+        allowed_kinds: Optional[set[str]] = None,
+        field_name: str = "asset_id",
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Validate that ``asset_id`` belongs to ``project_id`` with compatible character lineage."""
+        asset = self.get_asset(asset_id)
+        if asset["project_id"] != project_id:
+            raise ValueError(f"{field_name} {asset_id!r} does not belong to project {project_id!r}")
+        if require_approved and asset["status"] != "approved":
+            raise ValueError(f"{field_name} {asset_id!r} must be an approved asset")
+        if allowed_kinds is not None and asset["kind"] not in allowed_kinds:
+            allowed_label = ", ".join(sorted(allowed_kinds))
+            raise ValueError(
+                f"{field_name} {asset_id!r} must have kind in ({allowed_label}), got {asset['kind']!r}"
+            )
+        effective_cid = assert_same_character_lineage(
+            character_id,
+            asset,
+            field_name=field_name,
+        )
+        return asset, effective_cid
+
     def upsert_character_bible(
         self,
         *,
@@ -900,18 +974,20 @@ class AssetLoomStore:
         self.get_project(project_id)
         normalized_palette = normalize_hex_palette(locked_palette)
         if master_asset_id:
-            master = self.get_asset(master_asset_id)
-            if master["project_id"] != project_id or master["status"] != "approved":
-                raise ValueError("master_asset_id must be an approved asset in the same project")
-            if master.get("character_id") and master["character_id"] != character_id:
-                raise ValueError(
-                    f"master_asset_id {master_asset_id!r} belongs to character {master['character_id']!r}, not {character_id!r}"
-                )
+            self.require_approved_character_master(
+                master_asset_id,
+                project_id=project_id,
+                character_id=character_id,
+                field_name="master_asset_id",
+            )
         if turnaround_asset_ids:
             for tid in turnaround_asset_ids:
-                t_asset = self.get_asset(tid)
-                if t_asset["project_id"] != project_id:
-                    raise ValueError(f"turnaround asset {tid!r} does not belong to project {project_id!r}")
+                self.require_project_character_asset(
+                    tid,
+                    project_id=project_id,
+                    character_id=character_id,
+                    field_name="turnaround_asset_id",
+                )
         now = utc_now()
         with self._lock, self._connect() as conn:
             conn.execute(

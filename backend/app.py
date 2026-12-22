@@ -54,7 +54,12 @@ from backend.prompt_translator import (
     translate_model_prompts,
 )
 from backend.qa_metrics import estimate_production_plan, evaluate_asset_qa
-from backend.storage import AssetLoomStore, SAFE_ID_RE, verify_outside_mask_preserved
+from backend.storage import (
+    AssetLoomStore,
+    SAFE_ID_RE,
+    normalize_optional_id,
+    verify_outside_mask_preserved,
+)
 
 
 LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
@@ -313,6 +318,39 @@ def create_app(
                     )
         return await call_next(request)
 
+    def _validate_job_lineage(project_id: str, req: JobCreateRequest) -> Optional[str]:
+        req_cid = normalize_optional_id(req.character_id, "character_id")
+        if req.job_type == "pose":
+            if not req.master_asset_id or not req.action:
+                raise ValueError("pose job requires approved master_asset_id and action")
+            _, effective_cid = store.require_approved_character_master(
+                req.master_asset_id,
+                project_id=project_id,
+                character_id=req_cid,
+                field_name="master_asset_id",
+            )
+            if req.reference_frame_id:
+                _, effective_cid = store.require_project_character_asset(
+                    req.reference_frame_id,
+                    project_id=project_id,
+                    character_id=effective_cid,
+                    field_name="reference_frame_id",
+                )
+            return effective_cid
+        if req.job_type == "inpaint":
+            has_box = bool(req.mask_box and len(req.mask_box) == 4)
+            has_b64 = bool(req.mask_b64)
+            if not req.source_asset_id or not (has_box or has_b64):
+                raise ValueError("inpaint job requires source_asset_id and mask_box or mask_b64")
+            _, effective_cid = store.require_project_character_asset(
+                req.source_asset_id,
+                project_id=project_id,
+                character_id=req_cid,
+                field_name="source_asset_id",
+            )
+            return effective_cid
+        return req_cid
+
     def _run_job_background(
         job_id: str,
         project: Dict[str, Any],
@@ -394,20 +432,22 @@ def create_app(
             elif req.job_type == "pose":
                 if not req.master_asset_id or not req.action:
                     raise ValueError("pose job requires approved master_asset_id and action")
-                master = store.get_asset(req.master_asset_id)
-                if master["project_id"] != project["project_id"] or master["status"] != "approved":
-                    raise ValueError("master_asset_id must be an approved asset in the same project")
-                req_cid = req.character_id.strip() if req.character_id else None
-                if req_cid and master.get("character_id") and master["character_id"] != req_cid:
-                    raise ValueError(
-                        f"master_asset_id belongs to character {master['character_id']!r}, not {req_cid!r}"
-                    )
+                req_cid = normalize_optional_id(req.character_id, "character_id")
+                master, effective_cid = store.require_approved_character_master(
+                    req.master_asset_id,
+                    project_id=project["project_id"],
+                    character_id=req_cid,
+                    field_name="master_asset_id",
+                )
                 master_png = store.read_blob_verified(master["file_hash"])
                 ref_frame_b64: Optional[str] = None
                 if req.reference_frame_id:
-                    ref_asset = store.get_asset(req.reference_frame_id)
-                    if ref_asset["project_id"] != project["project_id"]:
-                        raise ValueError("reference_frame_id does not belong to project")
+                    ref_asset, effective_cid = store.require_project_character_asset(
+                        req.reference_frame_id,
+                        project_id=project["project_id"],
+                        character_id=effective_cid,
+                        field_name="reference_frame_id",
+                    )
                     ref_png = store.read_blob_verified(ref_asset["file_hash"])
                     ref_frame_b64 = base64.b64encode(ref_png).decode("ascii")
                 res = _call_worker_json(
@@ -438,7 +478,7 @@ def create_app(
                 pose_png = base64.b64decode(res["image_b64"])
                 asset = store.create_asset_version(
                     project_id=project["project_id"],
-                    character_id=req_cid or master.get("character_id"),
+                    character_id=effective_cid,
                     kind="pose",
                     png_bytes=pose_png,
                     prompt_raw=stored_prompt_raw,
@@ -470,9 +510,12 @@ def create_app(
                 has_b64 = bool(req.mask_b64)
                 if not req.source_asset_id or not (has_box or has_b64):
                     raise ValueError("inpaint job requires source_asset_id and mask_box or mask_b64")
-                src = store.get_asset(req.source_asset_id)
-                if src["project_id"] != project["project_id"]:
-                    raise ValueError("source_asset_id does not belong to project")
+                src, effective_cid = store.require_project_character_asset(
+                    req.source_asset_id,
+                    project_id=project["project_id"],
+                    character_id=req.character_id,
+                    field_name="source_asset_id",
+                )
                 orig_png = store.read_blob_verified(src["file_hash"])
                 box: Optional[Tuple[int, int, int, int]] = (
                     (
@@ -509,7 +552,7 @@ def create_app(
                     raise RuntimeError("Worker inpaint output modified pixels outside mask + feather_px")
                 asset = store.create_asset_version(
                     project_id=project["project_id"],
-                    character_id=req.character_id or src.get("character_id"),
+                    character_id=effective_cid,
                     kind="edit",
                     png_bytes=edited_png,
                     prompt_raw=stored_prompt_raw,
@@ -747,7 +790,12 @@ def create_app(
             png_bytes = store.read_blob_verified(asset["file_hash"])
             ref_bytes: Optional[bytes] = None
             if req.reference_asset_id:
-                ref_asset = store.get_asset(req.reference_asset_id)
+                ref_asset, _ = store.require_project_character_asset(
+                    req.reference_asset_id,
+                    project_id=asset["project_id"],
+                    character_id=asset.get("character_id"),
+                    field_name="reference_asset_id",
+                )
                 ref_bytes = store.read_blob_verified(ref_asset["file_hash"])
             raw_box = req.mask_box if req.mask_box is not None else asset.get("mask_box")
             box: Optional[Tuple[int, int, int, int]] = (
@@ -911,9 +959,12 @@ def create_app(
     def create_atlas(project_id: str, body: AtlasPackRequest) -> Dict[str, Any]:
         try:
             proj = store.get_project(project_id)
-            asset = store.get_asset(body.asset_id)
-            if asset["project_id"] != project_id or asset["status"] != "approved":
-                raise ValueError("Atlas packing requires an approved asset in the same project")
+            asset, effective_cid = store.require_approved_character_master(
+                body.asset_id,
+                project_id=project_id,
+                character_id=body.character_id,
+                field_name="asset_id",
+            )
             raw = store.read_blob_verified(asset["file_hash"])
             clip_frames: Optional[Dict[str, List[bytes]]] = None
             if body.clip_asset_ids:
@@ -921,11 +972,14 @@ def create_app(
                 for clip_name, aid_list in body.clip_asset_ids.items():
                     frames_data: List[bytes] = []
                     for aid in aid_list:
-                        fa = store.get_asset(aid)
-                        if fa["project_id"] != project_id or fa["status"] != "approved":
-                            raise ValueError(
-                                f"Clip '{clip_name}' asset {aid} must be an approved asset in the same project"
-                            )
+                        fa, effective_cid = store.require_project_character_asset(
+                            aid,
+                            project_id=project_id,
+                            character_id=effective_cid,
+                            require_approved=True,
+                            allowed_kinds={"character_master", "pose"},
+                            field_name=f"clip '{clip_name}' asset",
+                        )
                         frames_data.append(store.read_blob_verified(fa["file_hash"]))
                     if frames_data:
                         clip_frames[clip_name] = frames_data
@@ -946,7 +1000,7 @@ def create_app(
                 package_id=res["atlas_id"],
                 project_id=project_id,
                 package_type="atlas",
-                character_id=body.character_id or asset.get("character_id"),
+                character_id=effective_cid,
                 source_asset_id=body.asset_id,
                 label=f"Atlas · {body.character_name} ({body.cell_size}px)",
                 primary_sha256=res["png_sha256"],
@@ -1184,11 +1238,18 @@ def create_app(
             steps=int(replay_steps) if replay_steps is not None else None,
             source_asset_id=asset.get("parent_version_id") if job_type == "inpaint" else None,
             master_asset_id=asset.get("parent_version_id") if job_type == "pose" else None,
+            reference_frame_id=asset.get("reference_frame_id") if job_type == "pose" else None,
             action=asset.get("action") if job_type == "pose" else None,
             strength=req.strength,
             mask_box=asset.get("mask_box") if job_type == "inpaint" else None,
             feather_px=int(asset.get("feather_px") or 0),
         )
+        try:
+            _validate_job_lineage(asset["project_id"], job_req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         def _resolve_prev_translation() -> Optional[Dict[str, Any]]:
             if isinstance(png_prov, dict):
                 if isinstance(png_prov.get("prompt_translation"), dict):
@@ -1313,11 +1374,17 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            effective_cid = _validate_job_lineage(project_id, body)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         job = store.create_job(
             project_id,
             body.job_type,
             body.model_dump(),
-            character_id=body.character_id,
+            character_id=effective_cid,
         )
         broker.publish("job_updated", job)
         job_executor.submit(_run_job_background, job["job_id"], proj, body)
