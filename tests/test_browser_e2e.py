@@ -33,7 +33,7 @@ from PIL import Image, ImageDraw
 import uvicorn
 
 from backend.app import create_app
-from backend.phase4_6 import export_godot_character_bundle, run_godot_import_smoke
+from backend.phase4_6 import run_godot_import_smoke
 from backend.storage import AssetLoomStore, sha256_bytes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +42,195 @@ RUNNER_PATH = REPO_ROOT / "frontend" / "tests" / "browser_e2e_runner.mjs"
 
 def _require_browser_e2e() -> bool:
     return os.environ.get("ASSETLOOM_REQUIRE_BROWSER_E2E", "").strip() == "1"
+
+
+def _require_godot_smoke() -> bool:
+    return os.environ.get("ASSETLOOM_REQUIRE_GODOT_SMOKE", "").strip() == "1"
+
+
+def _stage_godot_project_from_browser_atlas(
+    *,
+    atlas_png: bytes,
+    manifest: dict,
+    out_dir: Path,
+    project_id: str,
+    character_name: str,
+) -> Path:
+    """Create a minimal Godot 4 project importing the exact browser-exported atlas PNG & manifest."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "atlas.png").write_bytes(atlas_png)
+    (out_dir / "atlas.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    frames_dict = manifest["frames"]
+    anims_dict = manifest["animations"]
+    sub_resources: list[str] = []
+    frame_sub_id: dict[str, str] = {}
+    for idx, (fid, fmeta) in enumerate(frames_dict.items()):
+        sid = f"AtlasTexture_{idx:02d}"
+        frame_sub_id[fid] = sid
+        rect = fmeta["frame"]
+        sub_resources.append(
+            f'[sub_resource type="AtlasTexture" id="{sid}"]\n'
+            'atlas = ExtResource("1_atlas")\n'
+            f'region = Rect2({rect["x"]}, {rect["y"]}, {rect["w"]}, {rect["h"]})\n'
+        )
+    anim_blocks: list[str] = []
+    for clip_name, ameta in anims_dict.items():
+        frame_entries = ", ".join(
+            f'{{\n"duration": 1.0,\n"texture": SubResource("{frame_sub_id[fid]}")\n}}'
+            for fid in ameta["frames"]
+        )
+        loop_val = "true" if ameta.get("loop", False) else "false"
+        speed_val = float(ameta.get("fps", 12))
+        anim_blocks.append(
+            "{\n"
+            f'"frames": [{frame_entries}],\n'
+            f'"loop": {loop_val},\n'
+            f'"name": &"{clip_name}",\n'
+            f'"speed": {speed_val}\n'
+            "}"
+        )
+    load_steps = len(sub_resources) + 2
+    (out_dir / "character_frames.tres").write_text(
+        f'[gd_resource type="SpriteFrames" load_steps={load_steps} format=3]\n\n'
+        '[ext_resource type="Texture2D" path="res://atlas.png" id="1_atlas"]\n\n'
+        + "\n".join(sub_resources)
+        + "\n[resource]\nanimations = ["
+        + ", ".join(anim_blocks)
+        + "]\n",
+        encoding="utf-8",
+    )
+
+    godot_offset = manifest["meta"]["godot"]["offset"]
+    offset_x = float(godot_offset["x"])
+    offset_y = float(godot_offset["y"])
+    default_anim = "idle" if "idle" in anims_dict else next(iter(anims_dict.keys()))
+    (out_dir / "character.tscn").write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="SpriteFrames" path="res://character_frames.tres" id="1_frames"]\n\n'
+        f'[node name="{character_name}" type="AnimatedSprite2D"]\n'
+        'centered = true\n'
+        f'offset = Vector2({offset_x}, {offset_y})\n'
+        'sprite_frames = ExtResource("1_frames")\n'
+        f'animation = &"{default_anim}"\n',
+        encoding="utf-8",
+    )
+    (out_dir / "project.godot").write_text(
+        "; Minimal AssetLoom browser-export Godot 4 import smoke project.\n"
+        "config_version=5\n\n"
+        "[application]\n"
+        f'config/name="AssetLoomBrowserExport_{project_id}"\n'
+        'run/main_scene="res://character.tscn"\n',
+        encoding="utf-8",
+    )
+
+    expected_checks = json.dumps(
+        {
+            "offset_x": offset_x,
+            "offset_y": offset_y,
+            "clips": {
+                k: {
+                    "fps": float(v["fps"]),
+                    "loop": bool(v["loop"]),
+                    "frames": len(v["frames"]),
+                    "frame_regions": [
+                        [
+                            int(frames_dict[fid]["frame"]["x"]),
+                            int(frames_dict[fid]["frame"]["y"]),
+                            int(frames_dict[fid]["frame"]["w"]),
+                            int(frames_dict[fid]["frame"]["h"]),
+                        ]
+                        for fid in v["frames"]
+                    ],
+                }
+                for k, v in anims_dict.items()
+            },
+        },
+        ensure_ascii=False,
+    )
+    (out_dir / "verify_import.gd").write_text(
+        "extends SceneTree\n"
+        f"const EXPECTED_JSON := {json.dumps(expected_checks)}\n\n"
+        "func _fail(node: Node, msg: String) -> void:\n"
+        "\tif node != null:\n"
+        "\t\tnode.free()\n"
+        "\tpush_error(msg)\n"
+        "\tquit(1)\n\n"
+        "func _init() -> void:\n"
+        "\tvar expected: Dictionary = JSON.parse_string(EXPECTED_JSON)\n"
+        '\tvar packed: PackedScene = load("res://character.tscn")\n'
+        "\tif packed == null:\n"
+        '\t\t_fail(null, "Failed to load res://character.tscn")\n'
+        "\t\treturn\n"
+        "\tvar node := packed.instantiate() as AnimatedSprite2D\n"
+        "\tif node == null or not node.centered:\n"
+        '\t\t_fail(node, "AnimatedSprite2D invalid or centered != true")\n'
+        "\t\treturn\n"
+        '\tif absf(node.offset.x - float(expected["offset_x"])) > 0.01 or absf(node.offset.y - float(expected["offset_y"])) > 0.01:\n'
+        '\t\t_fail(node, "Pivot offset mismatch")\n'
+        "\t\treturn\n"
+        '\tvar tex: Texture2D = load("res://atlas.png")\n'
+        "\tif tex == null or tex.get_image() == null:\n"
+        '\t\t_fail(node, "Failed to load res://atlas.png")\n'
+        "\t\treturn\n"
+        "\tvar alpha_mode: int = tex.get_image().detect_alpha()\n"
+        "\tif alpha_mode == Image.ALPHA_NONE:\n"
+        '\t\t_fail(node, "atlas.png missing alpha channel")\n'
+        "\t\treturn\n"
+        "\tvar sf: SpriteFrames = node.sprite_frames\n"
+        '\tvar clips: Dictionary = expected["clips"]\n'
+        "\tvar clips_evidence: Dictionary = {}\n"
+        "\tfor clip_name in clips.keys():\n"
+        "\t\tvar anim_sn := StringName(clip_name)\n"
+        "\t\tif not sf.has_animation(anim_sn):\n"
+        '\t\t\t_fail(node, "Missing animation: %s" % clip_name)\n'
+        "\t\t\treturn\n"
+        "\t\tvar cfg: Dictionary = clips[clip_name]\n"
+        "\t\tvar actual_fps: float = sf.get_animation_speed(anim_sn)\n"
+        '\t\tif absf(actual_fps - float(cfg["fps"])) > 0.01:\n'
+        '\t\t\t_fail(node, "FPS mismatch")\n'
+        "\t\t\treturn\n"
+        "\t\tvar actual_loop: bool = sf.get_animation_loop(anim_sn)\n"
+        '\t\tif actual_loop != bool(cfg["loop"]):\n'
+        '\t\t\t_fail(node, "Loop mismatch")\n'
+        "\t\t\treturn\n"
+        "\t\tvar actual_count: int = sf.get_frame_count(anim_sn)\n"
+        '\t\tif actual_count != int(cfg["frames"]):\n'
+        '\t\t\t_fail(node, "Frame count mismatch")\n'
+        "\t\t\treturn\n"
+        '\t\tvar expected_regions: Array = cfg["frame_regions"]\n'
+        "\t\tvar actual_regions: Array = []\n"
+        "\t\tfor i in range(actual_count):\n"
+        "\t\t\tvar ft := sf.get_frame_texture(anim_sn, i) as AtlasTexture\n"
+        "\t\t\tif ft == null or ft.atlas == null:\n"
+        '\t\t\t\t_fail(node, "Invalid AtlasTexture")\n'
+        "\t\t\t\treturn\n"
+        "\t\t\tvar r: Rect2 = ft.region\n"
+        "\t\t\tvar er: Array = expected_regions[i]\n"
+        "\t\t\tif absf(r.position.x - float(er[0])) > 0.01 or absf(r.position.y - float(er[1])) > 0.01 or absf(r.size.x - float(er[2])) > 0.01 or absf(r.size.y - float(er[3])) > 0.01:\n"
+        '\t\t\t\t_fail(node, "Region mismatch")\n'
+        "\t\t\t\treturn\n"
+        "\t\t\tactual_regions.append([int(round(r.position.x)), int(round(r.position.y)), int(round(r.size.x)), int(round(r.size.y))])\n"
+        "\t\tnode.play(anim_sn)\n"
+        "\t\tvar ok_play: bool = node.is_playing() and node.animation == anim_sn\n"
+        "\t\tfor i in range(actual_count):\n"
+        "\t\t\tnode.frame = i\n"
+        "\t\t\tif node.frame != i:\n"
+        "\t\t\t\tok_play = false\n"
+        "\t\t\t\tbreak\n"
+        "\t\tnode.stop()\n"
+        "\t\tif not ok_play:\n"
+        '\t\t\t_fail(node, "Playback failed")\n'
+        "\t\t\treturn\n"
+        '\t\tclips_evidence[clip_name] = {"fps": actual_fps, "loop": actual_loop, "frame_count": actual_count, "frame_regions": actual_regions, "playback_verified": ok_play}\n'
+        '\tvar evidence: Dictionary = {"godot_version": str(Engine.get_version_info()["string"]), "centered": node.centered, "offset": [node.offset.x, node.offset.y], "alpha_detected": true, "alpha_mode": alpha_mode, "atlas_size": [tex.get_width(), tex.get_height()], "clips": clips_evidence}\n'
+        "\tnode.free()\n"
+        '\tprint("GODOT_IMPORT_EVIDENCE:" + JSON.stringify(evidence))\n'
+        '\tprint("GODOT_IMPORT_SMOKE_OK")\n'
+        "\tquit(0)\n",
+        encoding="utf-8",
+    )
+    return out_dir
 
 
 def _find_browser_candidates() -> list[str]:
@@ -256,7 +445,7 @@ class TestBrowserE2E(unittest.TestCase):
         self.fail(f"Missing E2E_RESULT in:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         raise AssertionError("unreachable")
 
-    def _attach_e2e_sse_control(self, app, worker: _StubWorkerServer, project_id: str) -> None:
+    def _attach_e2e_sse_control(self, app, worker: _StubWorkerServer, project_id: str, page2_job_id: str) -> None:
         # Remove original /api/events route only in the test app so we can simulate
         # a genuine EventSource drop + temporary 503 + reconnect without touching backend/app.py.
         orig_route = next(r for r in app.routes if getattr(r, "path", None) == "/api/events")
@@ -311,12 +500,15 @@ class TestBrowserE2E(unittest.TestCase):
             sse_state["offline"] = False
             return {"resumed": True}
 
-        @app.post("/__e2e/publish-missed-job")
-        def publish_missed_job():
-            missed = store.create_job(project_id, "concept", {"prompt": "missed during sse drop", "seed": 321})
-            store.update_job(missed["job_id"], status="succeeded")
-            broker.publish("job_updated", store.get_job(missed["job_id"]))
-            return missed
+        @app.post("/__e2e/fail-page2-job")
+        def fail_page2_job():
+            updated = store.update_job(
+                page2_job_id,
+                status="failed",
+                error_message="worker crashed during sse outage",
+            )
+            broker.publish("job_updated", updated)
+            return updated
 
     def test_browser_legacy_jobs_paging_cancel_retry_and_sse_reconnect(self) -> None:
         hero_png = _make_hero_png(size=64)
@@ -351,8 +543,9 @@ class TestBrowserE2E(unittest.TestCase):
                     model="local_png",
                 )
 
-                # Insert 1 legacy failed inpaint job (oldest) + 24 regular jobs = 25 total
+                # Insert 1 legacy failed inpaint job (oldest) + 1 page-2 running SSE target + 23 succeeded = 25 total
                 legacy_id = "job_legacy_inline_mask"
+                page2_sse_job_id = "job_page2_sse_target"
                 legacy_payload = json.dumps(
                     {
                         "job_type": "inpaint",
@@ -361,6 +554,14 @@ class TestBrowserE2E(unittest.TestCase):
                         "mask_box": [12, 12, 48, 48],
                         "mask_b64": mask_b64,
                         "seed": 5,
+                    }
+                )
+                page2_payload = json.dumps(
+                    {
+                        "job_type": "concept",
+                        "prompt": "page 2 running job updated during sse outage",
+                        "style": "cel_shading",
+                        "seed": 22,
                     }
                 )
                 with closing(sqlite3.connect(store.db_path)) as conn:
@@ -374,12 +575,22 @@ class TestBrowserE2E(unittest.TestCase):
                         """,
                         (legacy_id, proj_id, legacy_payload),
                     )
+                    conn.execute(
+                        """
+                        INSERT INTO jobs (
+                            job_id, project_id, character_id, job_type, status, payload_json,
+                            result_asset_id, error_message, retry_of_job_id, retried_to_job_id,
+                            created_at, updated_at
+                        ) VALUES (?, ?, NULL, 'concept', 'running', ?, NULL, NULL, NULL, NULL, '2026-01-01T00:01:00Z', '2026-01-01T00:01:00Z')
+                        """,
+                        (page2_sse_job_id, proj_id, page2_payload),
+                    )
                     conn.commit()
-                for i in range(24):
+                for i in range(23):
                     j = store.create_job(proj_id, "concept", {"prompt": f"seed job {i}", "seed": i})
                     store.update_job(j["job_id"], status="succeeded")
 
-                self._attach_e2e_sse_control(app, worker, proj_id)
+                self._attach_e2e_sse_control(app, worker, proj_id, page2_sse_job_id)
                 worker.gate.clear()
                 executor_busy = threading.Event()
                 for route in app.routes:
@@ -404,11 +615,13 @@ class TestBrowserE2E(unittest.TestCase):
                             "url": server.url,
                             "projectId": proj_id,
                             "legacyJobId": legacy_id,
+                            "page2SseJobId": page2_sse_job_id,
                         },
                     )
                     self.assertEqual(res["consoleErrors"], [], msg=f"Unexpected JS errors: {res['consoleErrors']}")
+                    self.assertTrue(res["noReloadVerified"])
 
-                    # Confirm zero duplicate retries in SQLite and legacy inline mask was slimmed to blob hash
+                    # Confirm zero duplicate retries in SQLite for cancelled, legacy failed, and page-2 SSE-failed jobs
                     with closing(sqlite3.connect(store.db_path)) as conn:
                         c_retries = conn.execute(
                             "SELECT COUNT(*) FROM jobs WHERE retry_of_job_id = ?",
@@ -418,13 +631,19 @@ class TestBrowserE2E(unittest.TestCase):
                             "SELECT COUNT(*) FROM jobs WHERE retry_of_job_id = ?",
                             (legacy_id,),
                         ).fetchone()[0]
+                        p2_retries = conn.execute(
+                            "SELECT COUNT(*) FROM jobs WHERE retry_of_job_id = ?",
+                            (page2_sse_job_id,),
+                        ).fetchone()[0]
                     self.assertEqual(c_retries, 1)
                     self.assertEqual(l_retries, 1)
+                    self.assertEqual(p2_retries, 1)
                     legacy_retry = store.get_job(res["legacyRetryId"])
                     self.assertNotIn("mask_b64", legacy_retry["payload"])
                     self.assertEqual(legacy_retry["payload"]["mask_blob_hash"], mask_hash)
                     self.assertEqual(legacy_retry["status"], "succeeded")
-                    self.assertEqual(store.get_job(res["missedJobId"])["status"], "succeeded")
+                    self.assertEqual(store.get_job(page2_sse_job_id)["status"], "failed")
+                    self.assertEqual(store.get_job(res["page2RetryId"])["status"], "succeeded")
                 finally:
                     server.stop()
         finally:
@@ -473,29 +692,47 @@ class TestBrowserE2E(unittest.TestCase):
                     self.assertEqual(manifest["project_id"], "proj_e2e_godot")
                     self.assertEqual(manifest["status"], "approved")
 
-                    # Export approved master to Godot 4 bundle and verify import smoke
-                    bundle = export_godot_character_bundle(
-                        out_dir=tmp_path / "godot_exports",
+                    # Download the actual browser-exported atlas package and import THAT EXACT PNG/manifest in Godot
+                    self.assertEqual(len(res["atlasPackages"]), 1)
+                    atlas_pkg = res["atlasPackages"][0]
+                    with urlopen(f"{server.url}{atlas_pkg['urls']['png_url']}") as atlas_png_resp:
+                        self.assertEqual(atlas_png_resp.status, 200)
+                        browser_atlas_png = atlas_png_resp.read()
+                    with urlopen(f"{server.url}{atlas_pkg['urls']['manifest_url']}") as atlas_man_resp:
+                        self.assertEqual(atlas_man_resp.status, 200)
+                        browser_atlas_manifest = json.loads(atlas_man_resp.read().decode("utf-8"))
+                    self.assertEqual(sha256_bytes(browser_atlas_png), atlas_pkg["primary_sha256"])
+
+                    godot_dir = _stage_godot_project_from_browser_atlas(
+                        atlas_png=browser_atlas_png,
+                        manifest=browser_atlas_manifest,
+                        out_dir=tmp_path / "godot_browser_export",
                         project_id="proj_e2e_godot",
                         character_name="HeroE2E",
-                        base_png=exported_png,
-                        cell_size=256,
-                        pivot=(0.5, 0.9375),
-                        fps=12,
                     )
-                    smoke = run_godot_import_smoke(Path(bundle["bundle_dir"]))
+                    self.assertEqual(sha256_bytes((godot_dir / "atlas.png").read_bytes()), atlas_pkg["primary_sha256"])
+
+                    smoke = run_godot_import_smoke(godot_dir)
                     self.assertTrue(smoke["static_bundle_valid"])
                     self.assertTrue(smoke["has_transparent_alpha"])
+                    if _require_godot_smoke():
+                        self.assertTrue(smoke["godot_binary_found"], msg="ASSETLOOM_REQUIRE_GODOT_SMOKE=1 but Godot binary not found")
                     if smoke["godot_binary_found"]:
                         self.assertTrue(smoke["godot_editor_verified"], msg=str(smoke))
                         self.assertTrue(smoke["atlas_imported_file_exists"])
                         self.assertEqual(smoke["import_exit_code"], 0)
                         self.assertEqual(smoke["verify_exit_code"], 0)
                         self.assertTrue(bool(smoke["godot_version"]))
+                        expected_off = browser_atlas_manifest["meta"]["godot"]["offset"]
                         self.assertTrue(smoke["evidence"]["alpha_detected"])
                         self.assertTrue(smoke["evidence"]["centered"])
-                        self.assertEqual(smoke["evidence"]["offset"], [0.0, -112.0])
-                        self.assertTrue(smoke["evidence"]["clips"]["idle"]["playback_verified"])
+                        self.assertEqual(smoke["evidence"]["offset"], [float(expected_off["x"]), float(expected_off["y"])])
+                        for clip_name, ameta in browser_atlas_manifest["animations"].items():
+                            clip_ev = smoke["evidence"]["clips"][clip_name]
+                            self.assertEqual(clip_ev["fps"], float(ameta["fps"]))
+                            self.assertEqual(clip_ev["loop"], bool(ameta["loop"]))
+                            self.assertEqual(clip_ev["frame_count"], len(ameta["frames"]))
+                            self.assertTrue(clip_ev["playback_verified"])
                     else:
                         self.assertFalse(smoke["godot_editor_verified"])
                 finally:

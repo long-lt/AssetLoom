@@ -275,7 +275,7 @@ async function runJobsFlow(cdp) {
     throw new Error("Expected job heading to show bounded count (20/25)");
   }
 
-  // Page 2 shows remaining 5 jobs including the legacy failed inpaint job
+  // Page 2 shows remaining 5 jobs including the legacy failed inpaint job and running page-2 SSE target
   await cdp.eval("document.querySelector('[data-testid=\"jobs-next-page\"]').click()");
   await cdp.waitFor(
     "document.querySelectorAll('[data-testid^=\"job-row-\"]').length === 5",
@@ -284,6 +284,10 @@ async function runJobsFlow(cdp) {
   await cdp.waitFor(
     `Boolean(document.querySelector('[data-testid="retry-job-${cfg.legacyJobId}"]'))`,
     "legacy failed job retry button on page 2",
+  );
+  await cdp.waitFor(
+    `document.querySelector('[data-testid="job-row-${cfg.page2SseJobId}"]')?.innerText.toUpperCase().includes('RUNNING')`,
+    "page-2 SSE target job initially RUNNING",
   );
 
   // Back to page 1
@@ -355,30 +359,84 @@ async function runJobsFlow(cdp) {
     "legacy job displays retried_to_job_id badge",
   );
 
-  // Return to page 1 so the newest retry row and missed SSE event will be visible
+  // Return to page 1 so the newest legacy retry row completes visibly
   await cdp.eval("document.querySelector('[data-testid=\"jobs-prev-page\"]').click()");
   await cdp.waitFor(
     `document.querySelector('[data-testid="job-row-${legacyRetryId}"]')?.innerText.toUpperCase().includes('SUCCEEDED')`,
     `legacy retry succeeded (${legacyRetryId})`,
   );
 
-  // Test real EventSource disconnect + missed backend update + auto-reconnect refresh
+  // Page-2 job changing during SSE outage -> reconnect WITHOUT reload -> verify FAILED & retry once
+  await cdp.eval("document.querySelector('[data-testid=\"jobs-next-page\"]').click()");
+  await cdp.waitFor(
+    `Boolean(document.querySelector('[data-testid="job-row-${cfg.page2SseJobId}"]'))`,
+    `page-2 SSE target ${cfg.page2SseJobId} visible on page 2`,
+  );
+  const preRange = await cdp.eval("document.querySelector('[data-testid=\"jobs-page-range\"]')?.innerText || ''");
+  if (!preRange.startsWith("Hiển thị 21–")) {
+    throw new Error(`Expected to be on page 2 before SSE outage, got: ${preRange}`);
+  }
+  const hasRetryBefore = await cdp.eval(`Boolean(document.querySelector('[data-testid="retry-job-${cfg.page2SseJobId}"]'))`);
+  if (hasRetryBefore) {
+    throw new Error("Expected no retry button on RUNNING page-2 job before outage");
+  }
+  const noReloadToken = await cdp.eval("window.__e2eNoReloadToken = 'no-reload-' + Date.now(); window.__e2eNoReloadToken;");
+
   await fetch(`${cfg.url}/__e2e/sse-drop`, { method: "POST" });
   await cdp.waitFor("document.body.innerText.includes('SSE: Ngắt')", "SSE disconnected badge");
-  const missedJob = await fetch(`${cfg.url}/__e2e/publish-missed-job`, { method: "POST" }).then((r) => r.json());
+  await fetch(`${cfg.url}/__e2e/fail-page2-job`, { method: "POST" });
   await fetch(`${cfg.url}/__e2e/sse-resume`, { method: "POST" });
   await cdp.waitFor("document.body.innerText.includes('SSE: Đang kết nối')", "SSE reconnected badge", 15000);
+
+  const tokenAfter = await cdp.eval("window.__e2eNoReloadToken");
+  if (tokenAfter !== noReloadToken) {
+    throw new Error(`Page reloaded during SSE reconnect (expected ${noReloadToken}, got ${tokenAfter})`);
+  }
+  const postRange = await cdp.eval("document.querySelector('[data-testid=\"jobs-page-range\"]')?.innerText || ''");
+  if (!postRange.startsWith("Hiển thị 21–")) {
+    throw new Error(`Expected UI to stay on page 2 after SSE reconnect, got: ${postRange}`);
+  }
   await cdp.waitFor(
-    `Boolean(document.querySelector('[data-testid="job-row-${missedJob.job_id}"]'))`,
-    `missed job ${missedJob.job_id} synced after SSE reconnect`,
+    `document.querySelector('[data-testid="job-row-${cfg.page2SseJobId}"]')?.innerText.toUpperCase().includes('FAILED')`,
+    `page-2 job ${cfg.page2SseJobId} updated to FAILED after no-reload reconnect`,
     15000,
+  );
+  await cdp.waitFor(
+    `Boolean(document.querySelector('[data-testid="retry-job-${cfg.page2SseJobId}"]'))`,
+    `retry button appeared for failed page-2 job ${cfg.page2SseJobId}`,
+  );
+
+  // Retry the page-2 job from UI alongside concurrent duplicate POSTs
+  const dupPage2Resp = await cdp.eval(`(async () => {
+    const btn = document.querySelector('[data-testid="retry-job-${cfg.page2SseJobId}"]');
+    if (!btn) throw new Error('Missing retry button for page-2 job');
+    btn.click();
+    const [r1, r2] = await Promise.all([
+      fetch('/api/jobs/${cfg.page2SseJobId}/retry', { method: 'POST' }).then((r) => r.json()),
+      fetch('/api/jobs/${cfg.page2SseJobId}/retry', { method: 'POST' }).then((r) => r.json()),
+    ]);
+    return { id1: r1.job_id, id2: r2.job_id };
+  })()`);
+  if (!dupPage2Resp.id1 || dupPage2Resp.id1 !== dupPage2Resp.id2) {
+    throw new Error(`Duplicate page-2 retry IDs mismatch: ${JSON.stringify(dupPage2Resp)}`);
+  }
+  const page2RetryId = dupPage2Resp.id1;
+  await cdp.waitFor(
+    `document.querySelector('[data-testid="job-row-${cfg.page2SseJobId}"]')?.innerText.includes('${page2RetryId}')`,
+    "page-2 job displays retried_to_job_id badge",
+  );
+  await cdp.eval("document.querySelector('[data-testid=\"jobs-prev-page\"]').click()");
+  await cdp.waitFor(
+    `document.querySelector('[data-testid="job-row-${page2RetryId}"]')?.innerText.toUpperCase().includes('SUCCEEDED')`,
+    `page-2 retry succeeded (${page2RetryId})`,
   );
 
   return {
     cancelledJobId: queuedId,
     cancelledRetryId: dupCancelResp.id1,
     legacyRetryId,
-    missedJobId: missedJob.job_id,
+    page2RetryId,
+    noReloadVerified: tokenAfter === noReloadToken,
     consoleErrors: cdp.consoleErrors,
   };
 }
@@ -471,16 +529,29 @@ async function runCreateApproveExportFlow(cdp) {
     "export completed notice",
   );
 
+  // Pack Animation Atlas via the actual browser UI (exported atlas PNG + manifest will be imported in Godot)
+  await cdp.eval(`(() => {
+    const btn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Đóng gói Animation Atlas'));
+    if (!btn) throw new Error('Đóng gói Animation Atlas button not found');
+    btn.click();
+  })()`);
+  await cdp.waitFor(
+    "document.body.innerText.includes('Đã đóng gói Animation Atlas atlas_')",
+    "atlas export completed notice",
+  );
+
   const exportInfo = await cdp.eval(`(async () => {
     const exps = await fetch('/api/projects/${cfg.projectId}/exports').then(r => r.json());
     const assets = await fetch('/api/projects/${cfg.projectId}/assets').then(r => r.json());
-    return { exports: exps.exports, assets: assets.assets };
+    const pkgs = await fetch('/api/projects/${cfg.projectId}/packages?package_type=atlas').then(r => r.json());
+    return { exports: exps.exports, assets: assets.assets, atlasPackages: pkgs.packages };
   })()`);
   return {
     defaults,
     projectId: cfg.projectId,
     approvedAssets: exportInfo.assets.filter((a) => a.status === "approved"),
     exports: exportInfo.exports,
+    atlasPackages: exportInfo.atlasPackages,
     consoleErrors: cdp.consoleErrors,
   };
 }
