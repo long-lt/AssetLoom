@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -93,6 +94,11 @@ class TestGodotCharacterExport(unittest.TestCase):
             self.assertTrue(smoke["static_bundle_valid"])
             self.assertTrue(smoke["has_transparent_alpha"])
             self.assertEqual(smoke["missing_files"], [])
+            if os.environ.get("ASSETLOOM_REQUIRE_GODOT_SMOKE", "").strip() == "1":
+                self.assertTrue(
+                    smoke["godot_binary_found"],
+                    msg="ASSETLOOM_REQUIRE_GODOT_SMOKE=1 but Godot binary not found",
+                )
             if not smoke["godot_binary_found"]:
                 self.assertFalse(smoke["godot_editor_verified"])
                 self.assertIn("no editor signoff fabricated", smoke["reason"].lower())
