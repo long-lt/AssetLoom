@@ -9,7 +9,10 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -415,3 +418,380 @@ def export_nine_slice_ui(
         "manifest_path": str(json_path),
         "manifest": manifest,
     }
+
+
+def export_godot_character_bundle(
+    *,
+    out_dir: Path,
+    project_id: str,
+    character_name: str,
+    base_png: bytes,
+    cell_size: int = 256,
+    pivot: Tuple[float, float] = (0.5, 0.9375),
+    fps: int = 12,
+    clip_frames: Optional[Dict[str, List[bytes]]] = None,
+) -> Dict[str, Any]:
+    """Export a self-contained Godot 4 character bundle (RGBA atlas, .tres, .tscn, verify_import.gd).
+
+    Reuses ``pack_animation_atlas`` so the Godot ``centered=true`` sprite offset
+    matches the exact planted foot pivot coordinates. Never fabricates editor signoff.
+    """
+    bundle_root = Path(out_dir)
+    bundle_root.mkdir(parents=True, exist_ok=True)
+    atlas_res = pack_animation_atlas(
+        out_dir=bundle_root,
+        project_id=project_id,
+        character_name=character_name,
+        base_png=base_png,
+        cell_size=cell_size,
+        pivot=pivot,
+        target_engine="Godot 4",
+        fps=fps,
+        clip_frames=clip_frames,
+    )
+    atlas_dir = Path(atlas_res["png_path"]).parent
+    manifest = atlas_res["manifest"]
+    atlas_png_path = atlas_dir / "atlas.png"
+    atlas_json_path = atlas_dir / "atlas.json"
+    shutil.copyfile(atlas_res["png_path"], atlas_png_path)
+    atlas_json_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # Build Godot 4 SpriteFrames (.tres) with AtlasTexture sub-resources per frame
+    frames_dict: Dict[str, Dict[str, Any]] = manifest["frames"]
+    anims_dict: Dict[str, Dict[str, Any]] = manifest["animations"]
+    sub_resources: List[str] = []
+    frame_sub_id: Dict[str, str] = {}
+    for idx, (fid, fmeta) in enumerate(frames_dict.items()):
+        sid = f"AtlasTexture_{idx:02d}"
+        frame_sub_id[fid] = sid
+        rect = fmeta["frame"]
+        sub_resources.append(
+            f'[sub_resource type="AtlasTexture" id="{sid}"]\n'
+            'atlas = ExtResource("1_atlas")\n'
+            f'region = Rect2({rect["x"]}, {rect["y"]}, {rect["w"]}, {rect["h"]})\n'
+        )
+
+    anim_blocks: List[str] = []
+    for clip_name, ameta in anims_dict.items():
+        frame_entries = ", ".join(
+            f'{{\n"duration": 1.0,\n"texture": SubResource("{frame_sub_id[fid]}")\n}}'
+            for fid in ameta["frames"]
+        )
+        loop_val = "true" if ameta.get("loop", False) else "false"
+        speed_val = float(ameta.get("fps", fps))
+        anim_blocks.append(
+            "{\n"
+            f'"frames": [{frame_entries}],\n'
+            f'"loop": {loop_val},\n'
+            f'"name": &"{clip_name}",\n'
+            f'"speed": {speed_val}\n'
+            "}"
+        )
+
+    load_steps = len(sub_resources) + 2
+    tres_content = (
+        f'[gd_resource type="SpriteFrames" load_steps={load_steps} format=3]\n\n'
+        '[ext_resource type="Texture2D" path="res://atlas.png" id="1_atlas"]\n\n'
+        + "\n".join(sub_resources)
+        + "\n[resource]\nanimations = ["
+        + ", ".join(anim_blocks)
+        + "]\n"
+    )
+    tres_path = atlas_dir / "character_frames.tres"
+    tres_path.write_text(tres_content, encoding="utf-8")
+
+    # Build Godot 4 AnimatedSprite2D scene (.tscn) using exact planted foot offset
+    godot_offset = manifest["meta"]["godot"]["offset"]
+    offset_x = float(godot_offset["x"])
+    offset_y = float(godot_offset["y"])
+    default_anim = "idle" if "idle" in anims_dict else next(iter(anims_dict.keys()))
+    tscn_content = (
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="SpriteFrames" path="res://character_frames.tres" id="1_frames"]\n\n'
+        f'[node name="{character_name}" type="AnimatedSprite2D"]\n'
+        'centered = true\n'
+        f'offset = Vector2({offset_x}, {offset_y})\n'
+        'sprite_frames = ExtResource("1_frames")\n'
+        f'animation = &"{default_anim}"\n'
+    )
+    tscn_path = atlas_dir / "character.tscn"
+    tscn_path.write_text(tscn_content, encoding="utf-8")
+
+    project_godot_path = atlas_dir / "project.godot"
+    project_godot_path.write_text(
+        '; Minimal AssetLoom Godot 4 import smoke project.\n'
+        'config_version=5\n\n'
+        '[application]\n'
+        f'config/name="AssetLoomSmoke_{project_id}"\n'
+        'run/main_scene="res://character.tscn"\n',
+        encoding="utf-8",
+    )
+
+    verify_gd_path = atlas_dir / "verify_import.gd"
+    expected_checks = json.dumps(
+        {
+            "offset_x": offset_x,
+            "offset_y": offset_y,
+            "clips": {
+                k: {
+                    "fps": float(v["fps"]),
+                    "loop": bool(v["loop"]),
+                    "frames": len(v["frames"]),
+                    "frame_regions": [
+                        [
+                            int(frames_dict[fid]["frame"]["x"]),
+                            int(frames_dict[fid]["frame"]["y"]),
+                            int(frames_dict[fid]["frame"]["w"]),
+                            int(frames_dict[fid]["frame"]["h"]),
+                        ]
+                        for fid in v["frames"]
+                    ],
+                }
+                for k, v in anims_dict.items()
+            },
+        },
+        ensure_ascii=False,
+    )
+    verify_gd_path.write_text(
+        "extends SceneTree\n"
+        f'const EXPECTED_JSON := {json.dumps(expected_checks)}\n\n'
+        "func _fail(node: Node, msg: String) -> void:\n"
+        "\tif node != null:\n"
+        "\t\tnode.free()\n"
+        "\tpush_error(msg)\n"
+        "\tquit(1)\n\n"
+        "func _init() -> void:\n"
+        "\tvar expected: Dictionary = JSON.parse_string(EXPECTED_JSON)\n"
+        '\tvar packed: PackedScene = load("res://character.tscn")\n'
+        "\tif packed == null:\n"
+        '\t\t_fail(null, "Failed to load res://character.tscn")\n'
+        "\t\treturn\n"
+        "\tvar node := packed.instantiate() as AnimatedSprite2D\n"
+        "\tif node == null or not node.centered:\n"
+        '\t\t_fail(node, "AnimatedSprite2D invalid or centered != true")\n'
+        "\t\treturn\n"
+        '\tif absf(node.offset.x - float(expected["offset_x"])) > 0.01 or absf(node.offset.y - float(expected["offset_y"])) > 0.01:\n'
+        '\t\t_fail(node, "Pivot offset mismatch: %s" % [node.offset])\n'
+        "\t\treturn\n"
+        '\tvar tex: Texture2D = load("res://atlas.png")\n'
+        "\tif tex == null:\n"
+        '\t\t_fail(node, "Failed to load res://atlas.png")\n'
+        "\t\treturn\n"
+        "\tvar img: Image = tex.get_image()\n"
+        "\tif img == null:\n"
+        '\t\t_fail(node, "atlas.png returned null Image")\n'
+        "\t\treturn\n"
+        "\tvar alpha_mode: int = img.detect_alpha()\n"
+        "\tif alpha_mode == Image.ALPHA_NONE:\n"
+        '\t\t_fail(node, "atlas.png missing alpha channel")\n'
+        "\t\treturn\n"
+        '\tvar alpha_mode_name := "ALPHA_NONE"\n'
+        "\tif alpha_mode == Image.ALPHA_BIT:\n"
+        '\t\talpha_mode_name = "ALPHA_BIT"\n'
+        "\telif alpha_mode == Image.ALPHA_BLEND:\n"
+        '\t\talpha_mode_name = "ALPHA_BLEND"\n'
+        "\tvar sf: SpriteFrames = node.sprite_frames\n"
+        "\tif sf == null:\n"
+        '\t\t_fail(node, "AnimatedSprite2D missing SpriteFrames")\n'
+        "\t\treturn\n"
+        '\tvar clips: Dictionary = expected["clips"]\n'
+        "\tvar clips_evidence: Dictionary = {}\n"
+        "\tfor clip_name in clips.keys():\n"
+        "\t\tvar anim_sn := StringName(clip_name)\n"
+        "\t\tif not sf.has_animation(anim_sn):\n"
+        '\t\t\t_fail(node, "Missing animation: %s" % clip_name)\n'
+        "\t\t\treturn\n"
+        "\t\tvar cfg: Dictionary = clips[clip_name]\n"
+        "\t\tvar actual_fps: float = sf.get_animation_speed(anim_sn)\n"
+        '\t\tif absf(actual_fps - float(cfg["fps"])) > 0.01:\n'
+        '\t\t\t_fail(node, "FPS mismatch for %s: got %s expected %s" % [clip_name, actual_fps, cfg["fps"]])\n'
+        "\t\t\treturn\n"
+        "\t\tvar actual_loop: bool = sf.get_animation_loop(anim_sn)\n"
+        '\t\tif actual_loop != bool(cfg["loop"]):\n'
+        '\t\t\t_fail(node, "Loop mismatch for %s: got %s expected %s" % [clip_name, actual_loop, cfg["loop"]])\n'
+        "\t\t\treturn\n"
+        "\t\tvar actual_count: int = sf.get_frame_count(anim_sn)\n"
+        '\t\tif actual_count != int(cfg["frames"]):\n'
+        '\t\t\t_fail(node, "Frame count mismatch for %s: got %d expected %d" % [clip_name, actual_count, int(cfg["frames"])])\n'
+        "\t\t\treturn\n"
+        '\t\tvar expected_regions: Array = cfg["frame_regions"]\n'
+        "\t\tvar actual_regions: Array = []\n"
+        "\t\tfor i in range(actual_count):\n"
+        "\t\t\tvar frame_tex := sf.get_frame_texture(anim_sn, i) as AtlasTexture\n"
+        "\t\t\tif frame_tex == null or frame_tex.atlas == null:\n"
+        '\t\t\t\t_fail(node, "Invalid AtlasTexture for %s frame %d" % [clip_name, i])\n'
+        "\t\t\t\treturn\n"
+        "\t\t\tvar r: Rect2 = frame_tex.region\n"
+        "\t\t\tvar exp_r: Array = expected_regions[i]\n"
+        "\t\t\tif absf(r.position.x - float(exp_r[0])) > 0.01 or absf(r.position.y - float(exp_r[1])) > 0.01 or absf(r.size.x - float(exp_r[2])) > 0.01 or absf(r.size.y - float(exp_r[3])) > 0.01:\n"
+        '\t\t\t\t_fail(node, "Frame region mismatch for %s frame %d: got %s expected %s" % [clip_name, i, r, exp_r])\n'
+        "\t\t\t\treturn\n"
+        "\t\t\tactual_regions.append([int(round(r.position.x)), int(round(r.position.y)), int(round(r.size.x)), int(round(r.size.y))])\n"
+        "\t\tnode.play(anim_sn)\n"
+        "\t\tvar playback_ok: bool = node.is_playing() and node.animation == anim_sn\n"
+        "\t\tfor i in range(actual_count):\n"
+        "\t\t\tnode.frame = i\n"
+        "\t\t\tvar cur_tex := sf.get_frame_texture(node.animation, node.frame) as AtlasTexture\n"
+        "\t\t\tif node.frame != i or cur_tex == null:\n"
+        "\t\t\t\tplayback_ok = false\n"
+        "\t\t\t\tbreak\n"
+        "\t\t\tvar cr: Rect2 = cur_tex.region\n"
+        "\t\t\tvar exp_cr: Array = expected_regions[i]\n"
+        "\t\t\tif absf(cr.position.x - float(exp_cr[0])) > 0.01 or absf(cr.position.y - float(exp_cr[1])) > 0.01 or absf(cr.size.x - float(exp_cr[2])) > 0.01 or absf(cr.size.y - float(exp_cr[3])) > 0.01:\n"
+        "\t\t\t\tplayback_ok = false\n"
+        "\t\t\t\tbreak\n"
+        "\t\tnode.stop()\n"
+        "\t\tif not playback_ok:\n"
+        '\t\t\t_fail(node, "Playback verification failed for %s" % clip_name)\n'
+        "\t\t\treturn\n"
+        "\t\tclips_evidence[clip_name] = {\n"
+        '\t\t\t"fps": actual_fps,\n'
+        '\t\t\t"loop": actual_loop,\n'
+        '\t\t\t"frame_count": actual_count,\n'
+        '\t\t\t"frame_regions": actual_regions,\n'
+        '\t\t\t"playback_verified": playback_ok,\n'
+        "\t\t}\n"
+        "\tvar evidence: Dictionary = {\n"
+        '\t\t"godot_version": str(Engine.get_version_info()["string"]),\n'
+        '\t\t"centered": node.centered,\n'
+        '\t\t"offset": [node.offset.x, node.offset.y],\n'
+        '\t\t"alpha_detected": alpha_mode != Image.ALPHA_NONE,\n'
+        '\t\t"alpha_mode": alpha_mode,\n'
+        '\t\t"alpha_mode_name": alpha_mode_name,\n'
+        '\t\t"atlas_size": [tex.get_width(), tex.get_height()],\n'
+        '\t\t"clips": clips_evidence,\n'
+        "\t}\n"
+        "\tnode.free()\n"
+        '\tprint("GODOT_IMPORT_EVIDENCE:" + JSON.stringify(evidence))\n'
+        '\tprint("GODOT_IMPORT_SMOKE_OK")\n'
+        "\tquit(0)\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "atlas_id": atlas_res["atlas_id"],
+        "bundle_dir": str(atlas_dir),
+        "atlas_png": str(atlas_png_path),
+        "atlas_json": str(atlas_json_path),
+        "sprite_frames_tres": str(tres_path),
+        "scene_tscn": str(tscn_path),
+        "project_godot": str(project_godot_path),
+        "verify_script": str(verify_gd_path),
+        "png_sha256": atlas_res["png_sha256"],
+        "manifest": manifest,
+    }
+
+
+def _find_godot_binary() -> Optional[str]:
+    env_bin = os.environ.get("ASSETLOOM_GODOT_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("godot4", "godot", "godot4.exe", "godot.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def run_godot_import_smoke(bundle_dir: Path, *, timeout_s: int = 30) -> Dict[str, Any]:
+    """Validate a Godot 4 export bundle honestly (real headless import if binary exists)."""
+    bdir = Path(bundle_dir)
+    required = [
+        "atlas.png",
+        "atlas.json",
+        "character_frames.tres",
+        "character.tscn",
+        "project.godot",
+        "verify_import.gd",
+    ]
+    missing = [name for name in required if not (bdir / name).is_file()]
+    static_ok = not missing
+    has_alpha = False
+    if (bdir / "atlas.png").is_file():
+        with Image.open(bdir / "atlas.png") as im:
+            im_rgba = im.convert("RGBA")
+            extrema = im_rgba.getchannel("A").getextrema()
+            has_alpha = extrema is not None and extrema[0] < 255 and extrema[1] > 0
+            if not has_alpha:
+                static_ok = False
+
+    godot_bin = _find_godot_binary()
+    if godot_bin is None:
+        return {
+            "static_bundle_valid": static_ok,
+            "missing_files": missing,
+            "has_transparent_alpha": has_alpha,
+            "godot_binary_found": False,
+            "godot_binary_path": None,
+            "godot_editor_verified": False,
+            "reason": "Godot 4 executable not found (checked ASSETLOOM_GODOT_BIN and PATH); no editor signoff fabricated.",
+        }
+
+    try:
+        ver_info_proc = subprocess.run(
+            [godot_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=min(timeout_s, 15),
+        )
+        godot_version = (ver_info_proc.stdout or ver_info_proc.stderr).strip()
+        imp_proc = subprocess.run(
+            [godot_bin, "--headless", "--import", "--path", str(bdir)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        atlas_imported_file_exists = (bdir / "atlas.png.import").is_file()
+        ver_proc = subprocess.run(
+            [godot_bin, "--headless", "--path", str(bdir), "--script", "res://verify_import.gd"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        evidence: Optional[Dict[str, Any]] = None
+        for line in ver_proc.stdout.splitlines():
+            if line.startswith("GODOT_IMPORT_EVIDENCE:"):
+                raw = line[len("GODOT_IMPORT_EVIDENCE:"):].strip()
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        evidence = parsed
+                except json.JSONDecodeError:
+                    evidence = None
+                break
+        verified = (
+            static_ok
+            and atlas_imported_file_exists
+            and imp_proc.returncode == 0
+            and ver_proc.returncode == 0
+            and "GODOT_IMPORT_SMOKE_OK" in (ver_proc.stdout + ver_proc.stderr)
+            and isinstance(evidence, dict)
+        )
+        return {
+            "static_bundle_valid": static_ok,
+            "missing_files": missing,
+            "has_transparent_alpha": has_alpha,
+            "godot_binary_found": True,
+            "godot_binary_path": godot_bin,
+            "godot_version": godot_version,
+            "atlas_imported_file_exists": atlas_imported_file_exists,
+            "godot_editor_verified": verified,
+            "import_exit_code": imp_proc.returncode,
+            "verify_exit_code": ver_proc.returncode,
+            "evidence": evidence,
+            "import_stdout": imp_proc.stdout.strip(),
+            "import_stderr": imp_proc.stderr.strip(),
+            "verify_stdout": ver_proc.stdout.strip(),
+            "verify_stderr": ver_proc.stderr.strip(),
+            "reason": "OK" if verified else "Godot headless import smoke failed; inspect import/verify stdout/stderr.",
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "static_bundle_valid": static_ok,
+            "missing_files": missing,
+            "has_transparent_alpha": has_alpha,
+            "godot_binary_found": True,
+            "godot_binary_path": godot_bin,
+            "godot_editor_verified": False,
+            "reason": f"Godot headless execution error: {exc}",
+        }

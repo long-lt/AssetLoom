@@ -17,6 +17,21 @@ export function isCurrentRefresh(
   return requestId === latestRequestId && requestProjectId === activeProjectId;
 }
 
+export function shouldApplyJobsResponse(
+  requestId: number,
+  latestRequestId: number,
+  requestProjectId: string,
+  activeProjectId: string,
+  requestOffset: number,
+  currentOffset: number,
+): boolean {
+  return (
+    requestId === latestRequestId &&
+    requestProjectId === activeProjectId &&
+    requestOffset === currentOffset
+  );
+}
+
 export function shouldHandleProjectEvent(
   activeProjectId: string,
   eventPayload: { project_id?: string | null } | null | undefined,

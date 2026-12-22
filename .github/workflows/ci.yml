@@ -90,8 +90,16 @@ jobs:
           $smokeData = Join-Path $env:RUNNER_TEMP "assetloom-ci-smoke"
           .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Seed synthetic SQLite project row before rerun (never real data)
+          & .\.venv\Scripts\python.exe -c "from pathlib import Path; from backend.storage import AssetLoomStore; s = AssetLoomStore(Path(r'$smokeData')); s.create_project(project_id='win_ci_synthetic_rerun', name='CI Rerun Check', style_guide_id='sg_ci', cell_size=256, fps=12)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Safe rerun check: must reuse venv, node_modules, and SQLite DB cleanly
-          .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
+          $rerunOut = .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60 | Tee-Object -Variable _rerunLines | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($rerunOut -notmatch '"reused_existing_db":\s*true') { throw "Expected reused_existing_db=true on rerun" }
+          if ($rerunOut -notmatch 'Reusing existing Python environment') { throw "Expected venv reuse message on rerun" }
+          if ($rerunOut -notmatch 'Reusing existing frontend/node_modules') { throw "Expected node_modules reuse message on rerun" }
+          & .\.venv\Scripts\python.exe -c "from pathlib import Path; from backend.storage import AssetLoomStore; s = AssetLoomStore(Path(r'$smokeData')); p = s.get_project('win_ci_synthetic_rerun'); assert p['name'] == 'CI Rerun Check', p"
           exit $LASTEXITCODE
       - name: Upload Windows smoke logs
         if: always()
@@ -100,3 +108,75 @@ jobs:
           name: windows-bootstrap-smoke-logs
           path: ${{ runner.temp }}\assetloom-ci-smoke\logs
           if-no-files-found: ignore
+
+  browser-e2e-and-godot-smoke:
+    name: Browser E2E & Pinned Godot 4.8 Import Smoke
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: "4.8-stable"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install backend and frontend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          npm --prefix frontend ci
+      - name: Verify headless Chrome/Chromium binary is available
+        run: |
+          BROWSER_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$BROWSER_BIN" ]; then
+            echo "ERROR: No Chrome/Chromium binary found for required browser E2E." >&2
+            exit 1
+          fi
+          echo "Using browser: $BROWSER_BIN"
+          "$BROWSER_BIN" --version
+          echo "ASSETLOOM_BROWSER_BIN=$BROWSER_BIN" >> "$GITHUB_ENV"
+      - name: Download and verify pinned Godot 4.8-stable headless binary
+        run: |
+          GODOT_DIR="$RUNNER_TEMP/godot-${GODOT_VERSION}"
+          mkdir -p "$GODOT_DIR"
+          curl -fsSL -o "$GODOT_DIR/godot.zip" "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q "$GODOT_DIR/godot.zip" -d "$GODOT_DIR"
+          GODOT_BIN="$GODOT_DIR/Godot_v${GODOT_VERSION}_linux.x86_64"
+          chmod +x "$GODOT_BIN"
+          VER="$("$GODOT_BIN" --version)"
+          echo "Godot version: $VER"
+          case "$VER" in
+            4.8.stable*) ;;
+            *) echo "ERROR: Expected pinned Godot 4.8.stable, got: $VER" >&2; exit 1 ;;
+          esac
+          echo "ASSETLOOM_GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
+      - name: Run required Godot 4.8 smoke and browser E2E (fail if any check is skipped)
+        env:
+          ASSETLOOM_REQUIRE_BROWSER_E2E: "1"
+          ASSETLOOM_REQUIRE_GODOT_SMOKE: "1"
+          NO_PROXY: "127.0.0.1,localhost"
+        run: |
+          python - <<'PY'
+          import sys
+          import unittest
+
+          loader = unittest.TestLoader()
+          suite = loader.loadTestsFromNames([
+              "tests.test_godot_character_export",
+              "tests.test_browser_e2e",
+          ])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == 0:
+              sys.stderr.write("ERROR: Required browser/Godot suite ran 0 tests.\n")
+              sys.exit(1)
+          if len(result.skipped) > 0:
+              sys.stderr.write(f"ERROR: Required browser/Godot checks were skipped: {result.skipped}\n")
+              sys.exit(1)
+          if not result.wasSuccessful():
+              sys.exit(1)
+          PY

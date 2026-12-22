@@ -37,6 +37,7 @@ export default function App() {
   );
   const [seed, setSeed] = useState(101);
   const [featherPx, setFeatherPx] = useState(4);
+  const [retryingJobIds, setRetryingJobIds] = useState<Record<string, boolean>>({});
   const [maskSel, setMaskSel] = useState<MaskSelection>({
     mode: "brush",
     maskBox: null,
@@ -48,6 +49,10 @@ export default function App() {
     activeProjectId,
     assets,
     jobs,
+    jobsTotal,
+    jobsLimit,
+    jobsOffset,
+    jobsHasMore,
     exportsList,
     packagesList,
     characters,
@@ -68,6 +73,7 @@ export default function App() {
     setPivotX,
     setPivotY,
     setNotice,
+    loadJobsPage,
     refreshProjectData,
     handleSseEvent,
   } = useStudioStore();
@@ -111,8 +117,18 @@ export default function App() {
       .catch((err) => setNotice({ kind: "error", text: (err as Error).message }));
 
     const es = new EventSource("/api/events");
-    es.addEventListener("connected", () => setSseConnected(true));
-    es.onerror = () => setSseConnected(false);
+    let sseDisconnected = false;
+    es.addEventListener("connected", () => {
+      setSseConnected(true);
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        useStudioStore.getState().refreshProjectData().catch(() => {});
+      }
+    });
+    es.onerror = () => {
+      sseDisconnected = true;
+      setSseConnected(false);
+    };
     const sseTypes = [
       "job_updated",
       "asset_created",
@@ -288,6 +304,24 @@ export default function App() {
       setNotice({ kind: "info", text: `Đã hủy job ${jobId}.` });
     } catch (err) {
       setNotice({ kind: "error", text: (err as Error).message });
+    }
+  }
+
+  async function handleRetryJob(jobId: string) {
+    if (retryingJobIds[jobId]) return;
+    setRetryingJobIds((prev) => ({ ...prev, [jobId]: true }));
+    try {
+      const retried = await api.retryJob(jobId);
+      await refreshProjectData(activeProjectId);
+      setNotice({ kind: "info", text: `Đã thử lại job ${jobId} → ${retried.job_id}.` });
+    } catch (err) {
+      setNotice({ kind: "error", text: (err as Error).message });
+    } finally {
+      setRetryingJobIds((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
     }
   }
 
@@ -684,30 +718,80 @@ export default function App() {
             </section>
 
             <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-              <h2 className="text-sm font-semibold text-slate-100">
-                Hàng đợi Job Realtime ({jobs.length})
-              </h2>
-              <div className="mt-2 max-h-40 space-y-1.5 overflow-y-auto text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Hàng đợi Job Realtime ({jobsTotal > 0 ? `${jobs.length}/${jobsTotal}` : jobs.length})
+                </h2>
+                {(jobsTotal > jobsLimit || jobsOffset > 0) && (
+                  <div className="flex items-center gap-2 text-[11px] text-slate-300">
+                    <button
+                      type="button"
+                      data-testid="jobs-prev-page"
+                      disabled={jobsOffset <= 0}
+                      onClick={() => loadJobsPage(Math.max(0, jobsOffset - jobsLimit)).catch(() => {})}
+                      className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 hover:bg-slate-700 disabled:opacity-40"
+                    >
+                      Trang trước
+                    </button>
+                    <span data-testid="jobs-page-range" className="font-mono text-slate-400">
+                      Hiển thị {jobs.length > 0 ? jobsOffset + 1 : 0}–{jobsOffset + jobs.length} / {jobsTotal}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="jobs-next-page"
+                      disabled={!jobsHasMore}
+                      onClick={() => loadJobsPage(jobsOffset + jobsLimit).catch(() => {})}
+                      className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 hover:bg-slate-700 disabled:opacity-40"
+                    >
+                      Trang sau
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div data-testid="jobs-list" className="mt-2 max-h-56 space-y-1.5 overflow-y-auto text-xs">
                 {jobs.length === 0 && <p className="text-slate-500">Chưa có job nào.</p>}
                 {jobs.map((j) => (
                   <div
                     key={j.job_id}
+                    data-testid={`job-row-${j.job_id}`}
                     className="rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-slate-200">
                         {j.job_id} ({j.job_type})
                         {j.character_id ? ` · ${j.character_id}` : ""}
+                        {j.retry_of_job_id && (
+                          <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300">
+                            retry of {j.retry_of_job_id}
+                          </span>
+                        )}
                       </span>
                       <div className="flex items-center gap-2">
                         {j.status === "queued" && (
                           <button
                             type="button"
+                            data-testid={`cancel-job-${j.job_id}`}
                             onClick={() => handleCancelJob(j.job_id)}
                             className="rounded border border-amber-500/40 bg-amber-950/50 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-900/60"
                           >
                             Hủy
                           </button>
+                        )}
+                        {(j.status === "failed" || j.status === "cancelled") && !j.retried_to_job_id && (
+                          <button
+                            type="button"
+                            data-testid={`retry-job-${j.job_id}`}
+                            disabled={Boolean(retryingJobIds[j.job_id])}
+                            onClick={() => handleRetryJob(j.job_id)}
+                            className="rounded border border-sky-500/40 bg-sky-950/50 px-1.5 py-0.5 text-[10px] text-sky-200 hover:bg-sky-900/60 disabled:opacity-40"
+                          >
+                            {retryingJobIds[j.job_id] ? "Đang gửi..." : "Thử lại"}
+                          </button>
+                        )}
+                        {j.retried_to_job_id && (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                            Đã thử lại → {j.retried_to_job_id}
+                          </span>
                         )}
                         <span
                           className={`font-semibold uppercase ${

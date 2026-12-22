@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,30 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "assetloom-win.ps1"
 CMD_PATH = REPO_ROOT / "assetloom.cmd"
+
+
+def _parse_smoke_summary_json(stdout: str) -> dict:
+    """Extract the final smoke summary JSON object even if log paths contain braces."""
+    decoder = json.JSONDecoder()
+    brace_positions = [idx for idx, ch in enumerate(stdout) if ch == "{"]
+    fallback: dict | None = None
+    for idx in reversed(brace_positions):
+        try:
+            obj, end = decoder.raw_decode(stdout, idx)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        trailing = stdout[end:].strip()
+        if "backend_status" in obj and "worker_status" in obj and not trailing:
+            return obj
+        if "backend_status" in obj and "worker_status" in obj:
+            return obj
+        if fallback is None and not trailing:
+            fallback = obj
+    if fallback is not None:
+        return fallback
+    raise ValueError(f"Missing smoke JSON summary in:\n{stdout}")
 
 
 class TestWindowsBootstrapScript(unittest.TestCase):
@@ -204,6 +229,155 @@ class TestWindowsBootstrapScript(unittest.TestCase):
                 self.assertRegex(digest, r"^[0-9a-f]{64}$")
             sample.unlink()
             self.assertFalse(sample.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows smoke rerun persistence check")
+    def test_smoke_rerun_retains_synthetic_sqlite_project_and_reuses_dependencies(self) -> None:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell executable not found")
+        venv_dir = Path(sys.executable).resolve().parent.parent
+        if not (venv_dir / "Scripts" / "python.exe").is_file():
+            self.skipTest("Existing Windows virtualenv not found at sys.executable parent")
+
+        from backend.storage import AssetLoomStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "synthetic-smoke-{braces}-data"
+            env = dict(os.environ)
+            env["NO_PROXY"] = "127.0.0.1,localhost"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            def _run_smoke(worker_port: str, backend_port: str) -> tuple[str, dict]:
+                proc = subprocess.run(
+                    [
+                        ps,
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(SCRIPT_PATH),
+                        "-SmokeOnly",
+                        "-SkipFrontend",
+                        "-SkipInstall",
+                        "-DataDir",
+                        str(data_dir),
+                        "-VenvDir",
+                        str(venv_dir),
+                        "-WorkerPort",
+                        worker_port,
+                        "-BackendPort",
+                        backend_port,
+                        "-TimeoutSec",
+                        "45",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=90,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+                try:
+                    summary = _parse_smoke_summary_json(proc.stdout)
+                except ValueError as exc:
+                    self.fail(str(exc))
+                return proc.stdout, summary
+
+            # Run 1: creates synthetic DB and reuses existing venv without pip install
+            out1, sum1 = _run_smoke("19775", "19785")
+            self.assertFalse(sum1["reused_existing_db"])
+            self.assertTrue(sum1["no_auto_download_env"])
+            self.assertEqual(sum1["worker_status"], "ok")
+            self.assertEqual(sum1["backend_status"], "ok")
+            self.assertTrue(sum1["backend_sees_worker"])
+            self.assertIn("[Bootstrap] Reusing existing Python environment", out1)
+            self.assertNotIn("Installing Python backend dependencies", out1)
+
+            # Seed synthetic SQLite project row between runs (no real data)
+            store = AssetLoomStore(data_dir)
+            store.create_project(
+                project_id="win_smoke_synthetic_01",
+                name="Synthetic Rerun Check",
+                style_guide_id="sg_win_smoke",
+                cell_size=256,
+                fps=12,
+            )
+
+            # Run 2: must reuse existing DB & venv and retain the synthetic project row
+            out2, sum2 = _run_smoke("19776", "19786")
+            self.assertTrue(sum2["reused_existing_db"])
+            self.assertTrue(sum2["no_auto_download_env"])
+            self.assertEqual(sum2["worker_status"], "ok")
+            self.assertEqual(sum2["backend_status"], "ok")
+            self.assertTrue(sum2["backend_sees_worker"])
+            self.assertIn("[Bootstrap] Reusing existing Python environment", out2)
+            self.assertNotIn("Installing Python backend dependencies", out2)
+
+            reopened = AssetLoomStore(data_dir)
+            retained = reopened.get_project("win_smoke_synthetic_01")
+            self.assertEqual(retained["name"], "Synthetic Rerun Check")
+            self.assertEqual(retained["style_guide_id"], "sg_win_smoke")
+            self.assertEqual(retained["cell_size"], 256)
+            self.assertEqual(retained["fps"], 12)
+
+    def test_smoke_summary_parser_handles_braces_in_temp_path(self) -> None:
+        noisy_stdout = (
+            "[Bootstrap] DataDir: C:\\Temp\\run-{abc}\\nested-{1}{2}\\synthetic-smoke-data\n"
+            "[Bootstrap] Reusing existing Python environment\n"
+            "[Bootstrap] Health log: C:\\Temp\\{orphan-open-brace\\log.txt\n"
+            "{\n"
+            '  "worker_status": "ok",\n'
+            '  "backend_status": "ok",\n'
+            '  "backend_sees_worker": true,\n'
+            '  "reused_existing_db": true,\n'
+            '  "no_auto_download_env": true,\n'
+            '  "data_dir": "C:\\\\Temp\\\\run-{abc}\\\\nested-{1}{2}\\\\synthetic-smoke-data"\n'
+            "}\n"
+        )
+        parsed = _parse_smoke_summary_json(noisy_stdout)
+        self.assertEqual(parsed["worker_status"], "ok")
+        self.assertEqual(parsed["backend_status"], "ok")
+        self.assertTrue(parsed["backend_sees_worker"])
+        self.assertTrue(parsed["reused_existing_db"])
+        self.assertIn("{abc}", parsed["data_dir"])
+        self.assertIn("{1}{2}", parsed["data_dir"])
+
+        # Also handle an earlier unrelated JSON-like snippet plus trailing whitespace
+        with_earlier_json = (
+            '[Log] {"ignored": true}\n'
+            '[Path] C:\\Temp\\{unclosed\n'
+            '{"worker_status": "ok", "backend_status": "ok", "marker": "final"}\n   '
+        )
+        self.assertEqual(_parse_smoke_summary_json(with_earlier_json)["marker"], "final")
+
+        with self.assertRaises(ValueError):
+            _parse_smoke_summary_json("no json summary here {broken")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows bounded child cleanup check")
+    def test_stop_process_tree_terminates_owned_child_with_bounded_wait(self) -> None:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell executable not found")
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "Set-StrictMode -Version Latest; "
+            "$errs = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPT_PATH}', [ref]$null, [ref]$errs); "
+            "if ($errs.Count -gt 0) { throw 'Parse error' }; "
+            "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Stop-ProcessTree' }, $true); "
+            "if ($null -eq $fn) { throw 'Stop-ProcessTree function not found' }; "
+            "Invoke-Expression $fn.Extent.Text; "
+            f"$child = Start-Process -FilePath '{sys.executable}' -ArgumentList @('-c','import time; time.sleep(30)') -PassThru -WindowStyle Hidden; "
+            "$sw = [System.Diagnostics.Stopwatch]::StartNew(); "
+            "Stop-ProcessTree -Proc $child -WaitMs 2000; "
+            "$sw.Stop(); "
+            "if (-not $child.HasExited) { throw 'Owned child did not exit' }; "
+            "if ($sw.Elapsed.TotalSeconds -gt 5) { throw ('Cleanup exceeded bound: ' + $sw.Elapsed.TotalSeconds) }; "
+            "Write-Output ('CLEANUP_OK_MS=' + [int]$sw.ElapsedMilliseconds)"
+        )
+        proc = subprocess.run([ps, "-NoProfile", "-Command", ps_script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("CLEANUP_OK_MS=", proc.stdout)
 
 
 if __name__ == "__main__":

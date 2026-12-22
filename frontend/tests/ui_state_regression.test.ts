@@ -15,6 +15,7 @@ import {
 import {
   isCurrentRefresh,
   reconcileComparisonSelection,
+  shouldApplyJobsResponse,
   shouldHandleProjectEvent,
 } from "../src/uiState.ts";
 
@@ -136,4 +137,41 @@ test("App.tsx keeps newProjectStyle decoupled from hwStyle", () => {
   assert.ok(presetMatch, "onLoadSuVietSample handler not found in App.tsx");
   assert.equal(presetMatch[0].includes("setNewProjectStyle(preset.style)"), true);
   assert.equal(presetMatch[0].includes("setHwStyle("), false);
+});
+
+test("shouldApplyJobsResponse rejects stale page-2 responses after navigating to page 1", () => {
+  // SSE/refresh started at offset=20 with reqId=4, then loadJobsPage(0) bumped reqId=5 & offset=0
+  assert.equal(shouldApplyJobsResponse(4, 5, "project-a", "project-a", 20, 0), false);
+  // Same reqId but offset changed
+  assert.equal(shouldApplyJobsResponse(5, 5, "project-a", "project-a", 20, 0), false);
+  // Different project
+  assert.equal(shouldApplyJobsResponse(5, 5, "project-a", "project-b", 0, 0), false);
+  // Current matching response is accepted
+  assert.equal(shouldApplyJobsResponse(5, 5, "project-a", "project-a", 0, 0), true);
+});
+
+test("store.ts always uses bounded job pagination and App.tsx wires retry and paging", () => {
+  const storePath = path.resolve(import.meta.dirname, "../src/store.ts");
+  const storeSrc = fs.readFileSync(storePath, "utf8");
+  assert.equal(storeSrc.includes("DEFAULT_JOBS_PAGE_SIZE = 20"), true);
+  assert.equal(storeSrc.includes("loadJobsPage"), true);
+  assert.equal(storeSrc.includes("_jobsReqId"), true);
+  assert.equal(storeSrc.includes("shouldApplyJobsResponse"), true);
+  const calls = storeSrc.match(/api\.listJobs\([^)]*\)/g) ?? [];
+  assert.ok(calls.length >= 3, `expected >= 3 api.listJobs calls, got ${calls.length}`);
+  for (const call of calls) {
+    assert.equal(
+      call.includes("limit") && call.includes("offset"),
+      true,
+      `unbounded api.listJobs call found: ${call}`,
+    );
+  }
+
+  const appPath = path.resolve(import.meta.dirname, "../src/App.tsx");
+  const appSrc = fs.readFileSync(appPath, "utf8");
+  assert.equal(appSrc.includes("handleRetryJob"), true);
+  assert.equal(appSrc.includes("api.retryJob"), true);
+  assert.equal(appSrc.includes("loadJobsPage"), true);
+  assert.equal(appSrc.includes('data-testid="jobs-next-page"'), true);
+  assert.equal(appSrc.includes('data-testid="jobs-prev-page"'), true);
 });

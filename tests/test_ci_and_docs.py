@@ -39,6 +39,14 @@ class TestCIAndLicenseDocs(unittest.TestCase):
         self.assertIn('PYTHONUTF8: "1"', yml)
         self.assertIn("assetloom.cmd -SmokeOnly", yml)
         self.assertIn("RUNNER_TEMP", yml)
+        # Explicit browser E2E & pinned Godot 4.8 job that fails if any required check is skipped
+        self.assertIn("browser-e2e-and-godot-smoke:", yml)
+        self.assertIn('GODOT_VERSION: "4.8-stable"', yml)
+        self.assertIn('ASSETLOOM_REQUIRE_BROWSER_E2E: "1"', yml)
+        self.assertIn('ASSETLOOM_REQUIRE_GODOT_SMOKE: "1"', yml)
+        self.assertIn("tests.test_godot_character_export", yml)
+        self.assertIn("tests.test_browser_e2e", yml)
+        self.assertIn("len(result.skipped) > 0", yml)
 
         readme = README_PATH.read_text(encoding="utf-8")
         self.assertIn("Phạm vi coverage Backend", readme)
