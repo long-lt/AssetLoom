@@ -54,7 +54,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   characters: [],
   plan: null,
   selectedAssetId: null,
-  activeCharacterId: "VN-029",
+  activeCharacterId: "",
   filterByCharacter: false,
   assetFilter: "all",
   pivotX: 0.5,
