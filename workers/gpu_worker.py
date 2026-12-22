@@ -189,6 +189,20 @@ def build_concept_kwargs(
     return kwargs
 
 
+def allow_model_downloads() -> bool:
+    """Return True only when ASSETLOOM_ALLOW_MODEL_DOWNLOADS explicitly opts in."""
+    raw = os.environ.get("ASSETLOOM_ALLOW_MODEL_DOWNLOADS", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _format_missing_local_weights_error(kind: str, model_id: str, exc: Exception) -> RuntimeError:
+    return RuntimeError(
+        f"Local-only mode is enabled by default and no {kind} weights were found locally for "
+        f"{model_id!r}. No download was attempted. Place the weights in your local cache/path "
+        f"or opt in explicitly with ASSETLOOM_ALLOW_MODEL_DOWNLOADS=1. Underlying error: {exc}"
+    )
+
+
 class DiffusersEngine:
     """Lazy pipeline loader driven by prototype.hardware_advisor recommendations."""
 
@@ -196,14 +210,21 @@ class DiffusersEngine:
         self,
         hw: HardwareProfile,
         prompt_translator: Optional[PromptTranslator] = None,
+        allow_downloads: Optional[bool] = None,
     ) -> None:
         self.hw = hw
         self.prompt_translator: Optional[PromptTranslator] = (
             prompt_translator if prompt_translator is not None else LocalHttpPromptTranslator.from_env()
         )
+        self._allow_downloads = allow_downloads
         self._lock = threading.Lock()
         self._loaded_key: Optional[Tuple[str, str, str]] = None
         self._pipeline: Any = None
+
+    def _local_files_only(self) -> bool:
+        if self._allow_downloads is not None:
+            return not self._allow_downloads
+        return not allow_model_downloads()
 
     def resolve_plan(
         self,
@@ -302,8 +323,9 @@ class DiffusersEngine:
         # Free previous pipeline before loading a different task/model to avoid OOM on 8-12GB GPUs
         self._release_pipeline()
 
+        local_only = self._local_files_only()
         dtype = torch.float32
-        kwargs: Dict[str, Any] = {"use_safetensors": True}
+        kwargs: Dict[str, Any] = {"use_safetensors": True, "local_files_only": local_only}
         if plan["precision"] == "nf4_4bit" or "quantize_nf4" in plan["memory_flags"]:
             try:
                 from diffusers import BitsAndBytesConfig  # type: ignore
@@ -331,8 +353,17 @@ class DiffusersEngine:
         if controlnet_model and task == "pose":
             from diffusers import ControlNetModel  # type: ignore
 
-            cn_kwargs = {"torch_dtype": dtype, "use_safetensors": True}
-            kwargs["controlnet"] = ControlNetModel.from_pretrained(controlnet_model, **cn_kwargs)
+            cn_kwargs = {
+                "torch_dtype": dtype,
+                "use_safetensors": True,
+                "local_files_only": local_only,
+            }
+            try:
+                kwargs["controlnet"] = ControlNetModel.from_pretrained(controlnet_model, **cn_kwargs)
+            except Exception as exc:
+                if local_only:
+                    raise _format_missing_local_weights_error("ControlNet", controlnet_model, exc) from exc
+                raise
 
         if task == "inpaint":
             cls = AutoPipelineForInpainting
@@ -343,15 +374,33 @@ class DiffusersEngine:
         t0 = time.perf_counter()
         local_file = Path(plan["model_id"])
         if local_file.is_file() and hasattr(cls, "from_single_file"):
-            single_kwargs = {k: v for k, v in kwargs.items() if k in {"torch_dtype", "use_safetensors"}}
-            pipe = cls.from_single_file(str(local_file), **single_kwargs)
+            single_kwargs = {
+                k: v for k, v in kwargs.items() if k in {"torch_dtype", "use_safetensors", "local_files_only"}
+            }
+            try:
+                pipe = cls.from_single_file(str(local_file), **single_kwargs)
+            except Exception as exc:
+                if local_only:
+                    raise _format_missing_local_weights_error(
+                        "Diffusers single-file checkpoint", str(local_file), exc
+                    ) from exc
+                raise
         else:
             try:
                 pipe = cls.from_pretrained(plan["model_id"], **kwargs)
-            except Exception:
+            except Exception as exc:
                 if "variant" in kwargs:
                     kwargs.pop("variant", None)
-                    pipe = cls.from_pretrained(plan["model_id"], **kwargs)
+                    try:
+                        pipe = cls.from_pretrained(plan["model_id"], **kwargs)
+                    except Exception as retry_exc:
+                        if local_only:
+                            raise _format_missing_local_weights_error(
+                                "Diffusers model", plan["model_id"], retry_exc
+                            ) from retry_exc
+                        raise
+                elif local_only:
+                    raise _format_missing_local_weights_error("Diffusers model", plan["model_id"], exc) from exc
                 else:
                     raise
         self._apply_memory_flags(pipe, plan["memory_flags"], plan["backend"])
@@ -595,11 +644,18 @@ class DiffusersEngine:
                 pose_kwargs["controlnet_conditioning_scale"] = float(controlnet_scale)
                 pose_conditioning = f"controlnet_openpose:{resolved_cn}@{controlnet_scale}"
             if resolved_ipa_repo and hasattr(pipe, "load_ip_adapter"):
-                pipe.load_ip_adapter(
-                    resolved_ipa_repo,
-                    subfolder="sdxl_models" if "xl" in plan["model_id"].lower() else "models",
-                    weight_name=resolved_ipa_weight or "ip-adapter_sdxl.bin",
-                )
+                local_only = self._local_files_only()
+                try:
+                    pipe.load_ip_adapter(
+                        resolved_ipa_repo,
+                        subfolder="sdxl_models" if "xl" in plan["model_id"].lower() else "models",
+                        weight_name=resolved_ipa_weight or "ip-adapter_sdxl.bin",
+                        local_files_only=local_only,
+                    )
+                except Exception as exc:
+                    if local_only:
+                        raise _format_missing_local_weights_error("IP-Adapter", resolved_ipa_repo, exc) from exc
+                    raise
                 if hasattr(pipe, "set_ip_adapter_scale"):
                     pipe.set_ip_adapter_scale(float(ip_adapter_scale))
                 pose_kwargs["ip_adapter_image"] = master
