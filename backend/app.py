@@ -74,6 +74,8 @@ _SSE_STATUS_KEYS = (
     "status",
     "result_asset_id",
     "error_message",
+    "retry_of_job_id",
+    "retried_to_job_id",
     "asset_id",
     "deleted_asset_id",
     "character_id",
@@ -1481,6 +1483,116 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _job_create_request_from_stored_job(orig_job: Dict[str, Any]) -> JobCreateRequest:
+        payload = dict(orig_job.get("payload") or {})
+        mask_b64 = payload.get("mask_b64")
+        if not mask_b64 and payload.get("mask_blob_hash"):
+            mask_bytes = store.read_blob_verified(str(payload["mask_blob_hash"]))
+            mask_b64 = base64.b64encode(mask_bytes).decode("ascii")
+        pose_skel_b64 = payload.get("pose_skeleton_b64")
+        if not pose_skel_b64 and payload.get("pose_skeleton_blob_hash"):
+            skel_bytes = store.read_blob_verified(str(payload["pose_skeleton_blob_hash"]))
+            pose_skel_b64 = base64.b64encode(skel_bytes).decode("ascii")
+        req_kwargs: Dict[str, Any] = {
+            "job_type": str(payload.get("job_type") or orig_job["job_type"]),
+            "character_id": (
+                payload.get("character_id")
+                if payload.get("character_id") is not None
+                else orig_job.get("character_id")
+            ),
+            "prompt": str(payload.get("prompt") or ""),
+            "negative_prompt": str(payload.get("negative_prompt") or ""),
+            "style": str(payload.get("style") or "painterly"),
+            "seed": int(payload.get("seed") if payload.get("seed") is not None else 42),
+            "model_id": payload.get("model_id"),
+            "width": payload.get("width"),
+            "height": payload.get("height"),
+            "steps": payload.get("steps"),
+            "source_asset_id": payload.get("source_asset_id"),
+            "master_asset_id": payload.get("master_asset_id"),
+            "reference_frame_id": payload.get("reference_frame_id"),
+            "action": payload.get("action"),
+            "strength": float(payload.get("strength") if payload.get("strength") is not None else 0.55),
+            "pose_skeleton_b64": pose_skel_b64,
+            "controlnet_model": payload.get("controlnet_model"),
+            "controlnet_scale": float(
+                payload.get("controlnet_scale") if payload.get("controlnet_scale") is not None else 0.75
+            ),
+            "ip_adapter_repo": payload.get("ip_adapter_repo"),
+            "ip_adapter_weight": payload.get("ip_adapter_weight"),
+            "ip_adapter_scale": float(
+                payload.get("ip_adapter_scale") if payload.get("ip_adapter_scale") is not None else 0.6
+            ),
+            "mask_box": payload.get("mask_box"),
+            "mask_b64": mask_b64,
+            "feather_px": int(payload.get("feather_px") if payload.get("feather_px") is not None else 0),
+        }
+        return JobCreateRequest(**req_kwargs)
+
+    @app.post("/api/jobs/{job_id}/retry", status_code=202)
+    def retry_job(job_id: str) -> Dict[str, Any]:
+        try:
+            orig = store.get_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        existing_retry_id = orig.get("retried_to_job_id")
+        if existing_retry_id:
+            try:
+                return store.get_job(str(existing_retry_id))
+            except KeyError:
+                pass
+
+        if orig["status"] not in {"failed", "cancelled"}:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot retry job {job_id} in status {orig['status']!r} "
+                    "(only 'failed' or 'cancelled' jobs can be retried)"
+                ),
+            )
+
+        try:
+            proj = store.get_project(orig["project_id"])
+            job_req = _job_create_request_from_stored_job(orig)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if job_req.style not in SUPPORTED_STYLES:
+            raise HTTPException(status_code=400, detail=f"Unsupported style: {job_req.style}")
+
+        effective_prompt = (
+            f"{job_req.prompt}, {proj['style_keywords']}".strip(", ")
+            if proj["style_keywords"]
+            else job_req.prompt
+        )
+        try:
+            validate_model_prompts(
+                prompt=effective_prompt,
+                negative_prompt=job_req.negative_prompt,
+                context=job_req.job_type,
+            )
+            _validate_job_lineage(orig["project_id"], job_req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            retried_job, created = store.retry_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if created:
+            broker.publish("job_updated", store.get_job(job_id))
+            broker.publish("job_updated", retried_job)
+            job_executor.submit(_run_job_background, retried_job["job_id"], proj, job_req)
+        return retried_job
 
     @app.get("/api/events")
     async def sse_events(

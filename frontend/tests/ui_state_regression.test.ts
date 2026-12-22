@@ -137,3 +137,27 @@ test("App.tsx keeps newProjectStyle decoupled from hwStyle", () => {
   assert.equal(presetMatch[0].includes("setNewProjectStyle(preset.style)"), true);
   assert.equal(presetMatch[0].includes("setHwStyle("), false);
 });
+
+test("store.ts always uses bounded job pagination and App.tsx wires retry and paging", () => {
+  const storePath = path.resolve(import.meta.dirname, "../src/store.ts");
+  const storeSrc = fs.readFileSync(storePath, "utf8");
+  assert.equal(storeSrc.includes("DEFAULT_JOBS_PAGE_SIZE = 20"), true);
+  assert.equal(storeSrc.includes("loadJobsPage"), true);
+  const calls = storeSrc.match(/api\.listJobs\([^)]*\)/g) ?? [];
+  assert.ok(calls.length >= 3, `expected >= 3 api.listJobs calls, got ${calls.length}`);
+  for (const call of calls) {
+    assert.equal(
+      call.includes("limit") && call.includes("offset"),
+      true,
+      `unbounded api.listJobs call found: ${call}`,
+    );
+  }
+
+  const appPath = path.resolve(import.meta.dirname, "../src/App.tsx");
+  const appSrc = fs.readFileSync(appPath, "utf8");
+  assert.equal(appSrc.includes("handleRetryJob"), true);
+  assert.equal(appSrc.includes("api.retryJob"), true);
+  assert.equal(appSrc.includes("loadJobsPage"), true);
+  assert.equal(appSrc.includes('data-testid="jobs-next-page"'), true);
+  assert.equal(appSrc.includes('data-testid="jobs-prev-page"'), true);
+});

@@ -13,11 +13,17 @@ import { isCurrentRefresh, shouldHandleProjectEvent } from "./uiState";
 
 export type NoticeMessage = { kind: "info" | "error"; text: string } | null;
 
+export const DEFAULT_JOBS_PAGE_SIZE = 20;
+
 interface StudioState {
   projects: ProjectProfile[];
   activeProjectId: string;
   assets: AssetVersion[];
   jobs: JobRecord[];
+  jobsTotal: number;
+  jobsLimit: number;
+  jobsOffset: number;
+  jobsHasMore: boolean;
   exportsList: ExportRecord[];
   packagesList: StudioPackageRecord[];
   characters: CharacterBible[];
@@ -40,6 +46,7 @@ interface StudioState {
   setPivotX: (x: number) => void;
   setPivotY: (y: number) => void;
   setNotice: (notice: NoticeMessage) => void;
+  loadJobsPage: (offset: number) => Promise<void>;
   refreshProjectData: (projectId?: string) => Promise<void>;
   handleSseEvent: (eventType: string, rawData: string) => Promise<void>;
 }
@@ -49,6 +56,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   activeProjectId: "",
   assets: [],
   jobs: [],
+  jobsTotal: 0,
+  jobsLimit: DEFAULT_JOBS_PAGE_SIZE,
+  jobsOffset: 0,
+  jobsHasMore: false,
   exportsList: [],
   packagesList: [],
   characters: [],
@@ -67,6 +78,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({
       activeProjectId: projectId,
       selectedAssetId: null,
+      jobsOffset: 0,
+      jobsTotal: 0,
+      jobsHasMore: false,
     }),
   setSelectedAssetId: (assetId) => set({ selectedAssetId: assetId }),
   setActiveCharacterId: (characterId) => set({ activeCharacterId: characterId }),
@@ -76,15 +90,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setPivotY: (y) => set({ pivotY: Math.min(1, Math.max(0, Number.isFinite(y) ? y : 0.9375)) }),
   setNotice: (notice) => set({ notice }),
 
+  loadJobsPage: async (offset: number) => {
+    const projectId = get().activeProjectId;
+    if (!projectId) return;
+    const limit = get().jobsLimit;
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const jRes = await api.listJobs(projectId, { limit, offset: safeOffset });
+    if (get().activeProjectId !== projectId) return;
+    set({
+      jobs: jRes.jobs,
+      jobsTotal: jRes.total ?? jRes.jobs.length,
+      jobsOffset: jRes.offset ?? safeOffset,
+      jobsHasMore: Boolean(jRes.has_more),
+    });
+  },
+
   refreshProjectData: async (explicitProjectId?: string) => {
     const projectId = explicitProjectId ?? get().activeProjectId;
     if (!projectId) return;
     const reqId = get()._refreshReqId + 1;
+    const jobsLimit = get().jobsLimit;
+    const jobsOffset = explicitProjectId && explicitProjectId !== get().activeProjectId ? 0 : get().jobsOffset;
     set({ _refreshReqId: reqId });
 
     const [aRes, jRes, eRes, pkgRes, cRes, pRes] = await Promise.all([
       api.listAssets(projectId),
-      api.listJobs(projectId),
+      api.listJobs(projectId, { limit: jobsLimit, offset: jobsOffset }),
       api.listExports(projectId),
       api.listPackages(projectId),
       api.listCharacters(projectId),
@@ -101,6 +132,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({
       assets: aRes.assets,
       jobs: jRes.jobs,
+      jobsTotal: jRes.total ?? jRes.jobs.length,
+      jobsOffset: jRes.offset ?? jobsOffset,
+      jobsHasMore: Boolean(jRes.has_more),
       exportsList: eRes.exports,
       packagesList: pkgRes.packages,
       characters: cRes.characters,
@@ -129,8 +163,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     // Targeted partial refresh by event type to avoid 6-endpoint stampedes
     if (eventType === "job_updated") {
       const needAssets = payload?.status === "succeeded";
+      const jobsLimit = get().jobsLimit;
+      const jobsOffset = get().jobsOffset;
       const [jRes, aRes] = await Promise.all([
-        api.listJobs(projectId),
+        api.listJobs(projectId, { limit: jobsLimit, offset: jobsOffset }),
         needAssets ? api.listAssets(projectId) : Promise.resolve(null),
       ]);
       if (get().activeProjectId !== projectId) return;
@@ -139,6 +175,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         const stillExists = curSel ? aRes.assets.some((a) => a.asset_id === curSel) : false;
         set({
           jobs: jRes.jobs,
+          jobsTotal: jRes.total ?? jRes.jobs.length,
+          jobsOffset: jRes.offset ?? jobsOffset,
+          jobsHasMore: Boolean(jRes.has_more),
           assets: aRes.assets,
           selectedAssetId: stillExists
             ? curSel
@@ -147,7 +186,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             : null,
         });
       } else {
-        set({ jobs: jRes.jobs });
+        set({
+          jobs: jRes.jobs,
+          jobsTotal: jRes.total ?? jRes.jobs.length,
+          jobsOffset: jRes.offset ?? jobsOffset,
+          jobsHasMore: Boolean(jRes.has_more),
+        });
       }
       return;
     }

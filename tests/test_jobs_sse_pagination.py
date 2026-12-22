@@ -3,10 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 
 from fastapi.testclient import TestClient
@@ -196,6 +202,163 @@ class TestJobsSsePagination(unittest.TestCase):
         j_all = self.client.get("/api/jobs?project_id=proj_p12").json()
         self.assertEqual(len(j_all["jobs"]), 5)
         self.assertFalse(j_all["has_more"])
+
+    def test_retry_failed_cancelled_and_legacy_jobs_is_idempotent_and_concurrency_safe(self) -> None:
+        mask_png = _make_png(color=(255, 255, 255, 255), size=64)
+        mask_b64 = base64.b64encode(mask_png).decode("ascii")
+        mask_hash = sha256_bytes(mask_png)
+        out_b64 = self.png_b64
+        worker_calls: list[str] = []
+        worker_lock = threading.Lock()
+
+        class _StubWorker(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                with worker_lock:
+                    worker_calls.append(self.path)
+                body = json.dumps(
+                    {
+                        "image_b64": out_b64,
+                        "seed": 11,
+                        "provider": "stub_worker",
+                        "model": "stub_v1",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _StubWorker)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp2:
+                app2 = create_app(
+                    data_dir=Path(tmp2),
+                    gpu_worker_url=f"http://127.0.0.1:{port}",
+                )
+                with TestClient(app2) as c2:
+                    store2: AssetLoomStore = app2.state.store
+                    self.assertEqual(
+                        c2.post(
+                            "/api/projects",
+                            json={
+                                "project_id": "proj_retry",
+                                "name": "Retry Test",
+                                "style_guide_id": "sg_retry",
+                                "cell_size": 256,
+                                "fps": 12,
+                            },
+                        ).status_code,
+                        201,
+                    )
+                    src_asset = c2.post(
+                        "/api/projects/proj_retry/assets/import",
+                        json={
+                            "kind": "concept",
+                            "image_b64": self.png_b64,
+                            "prompt_raw": "base hero",
+                            "seed": 1,
+                        },
+                    ).json()
+
+                    # 1. Non-retryable queued / succeeded jobs return 409
+                    queued = store2.create_job("proj_retry", "concept", {"prompt": "wait", "seed": 2})
+                    self.assertEqual(c2.post(f"/api/jobs/{queued['job_id']}/retry").status_code, 409)
+
+                    # 2. Cancelled job retry succeeds and is idempotent on repeat calls
+                    cancelled = store2.cancel_job(queued["job_id"])
+                    self.assertEqual(cancelled["status"], "cancelled")
+                    r1 = c2.post(f"/api/jobs/{cancelled['job_id']}/retry")
+                    r2 = c2.post(f"/api/jobs/{cancelled['job_id']}/retry")
+                    self.assertEqual(r1.status_code, 202)
+                    self.assertEqual(r2.status_code, 202)
+                    self.assertEqual(r1.json()["job_id"], r2.json()["job_id"])
+                    retried_id = r1.json()["job_id"]
+                    self.assertEqual(r1.json()["retry_of_job_id"], cancelled["job_id"])
+
+                    deadline = time.time() + 10.0
+                    final_job = store2.get_job(retried_id)
+                    while final_job["status"] in {"queued", "running"} and time.time() < deadline:
+                        time.sleep(0.05)
+                        final_job = store2.get_job(retried_id)
+                    self.assertEqual(final_job["status"], "succeeded", msg=str(final_job))
+                    self.assertEqual(c2.post(f"/api/jobs/{retried_id}/retry").status_code, 409)
+
+                    # 3. Failed job concurrent retry across independent AssetLoomStore instances
+                    failed = store2.create_job("proj_retry", "concept", {"prompt": "fail once", "seed": 3})
+                    store2.update_job(failed["job_id"], status="failed", error_message="worker down")
+
+                    def _retry_with_new_store(_: int) -> tuple[str, bool]:
+                        s = AssetLoomStore(Path(tmp2))
+                        j, created = s.retry_job(failed["job_id"])
+                        return j["job_id"], created
+
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        results = list(pool.map(_retry_with_new_store, range(6)))
+                    ids = {r[0] for r in results}
+                    created_count = sum(1 for r in results if r[1])
+                    self.assertEqual(len(ids), 1)
+                    self.assertEqual(created_count, 1)
+                    failed_after = store2.get_job(failed["job_id"])
+                    self.assertEqual(failed_after["retried_to_job_id"], next(iter(ids)))
+
+                    # 4. Legacy failed inpaint job with inline mask_b64 and NULL retry columns
+                    legacy_id = "job_legacy_inline_mask"
+                    legacy_payload = json.dumps(
+                        {
+                            "job_type": "inpaint",
+                            "prompt": "fix belt",
+                            "source_asset_id": src_asset["asset_id"],
+                            "mask_box": [16, 12, 48, 56],
+                            "mask_b64": mask_b64,
+                            "seed": 5,
+                        }
+                    )
+                    with closing(sqlite3.connect(store2.db_path)) as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO jobs (
+                                job_id, project_id, character_id, job_type, status, payload_json,
+                                result_asset_id, error_message, retry_of_job_id, retried_to_job_id,
+                                created_at, updated_at
+                            ) VALUES (?, 'proj_retry', NULL, 'inpaint', 'failed', ?, NULL, 'legacy crash', NULL, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                            """,
+                            (legacy_id, legacy_payload),
+                        )
+                        conn.commit()
+                    lr = c2.post(f"/api/jobs/{legacy_id}/retry")
+                    self.assertEqual(lr.status_code, 202, msg=lr.text)
+                    lr_job = lr.json()
+                    self.assertEqual(lr_job["retry_of_job_id"], legacy_id)
+                    self.assertNotIn("mask_b64", lr_job["payload"])
+                    self.assertEqual(lr_job["payload"]["mask_blob_hash"], mask_hash)
+                    self.assertEqual(store2.read_blob_verified(mask_hash), mask_png)
+
+                    deadline = time.time() + 10.0
+                    legacy_done = store2.get_job(lr_job["job_id"])
+                    while legacy_done["status"] in {"queued", "running"} and time.time() < deadline:
+                        time.sleep(0.05)
+                        legacy_done = store2.get_job(lr_job["job_id"])
+                    self.assertEqual(legacy_done["status"], "succeeded", msg=str(legacy_done))
+
+                    with closing(sqlite3.connect(store2.db_path)) as conn:
+                        retry_rows = conn.execute(
+                            "SELECT COUNT(*) FROM jobs WHERE retry_of_job_id = ?",
+                            (legacy_id,),
+                        ).fetchone()[0]
+                    self.assertEqual(retry_rows, 1)
+                    self.assertEqual(worker_calls, ["/generate/concept", "/generate/inpaint"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

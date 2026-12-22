@@ -42,8 +42,18 @@ export interface JobRecord {
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   result_asset_id: string | null;
   error_message: string | null;
+  retry_of_job_id?: string | null;
+  retried_to_job_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface JobListResponse {
+  jobs: JobRecord[];
+  total: number;
+  limit: number | null;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface ModelRec {
@@ -216,10 +226,18 @@ export const api = {
     fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }).then((r) =>
       handleJson<JobRecord>(r)
     ),
-  listJobs: (projectId: string) =>
-    fetch(`/api/jobs?project_id=${encodeURIComponent(projectId)}`).then((r) =>
-      handleJson<{ jobs: JobRecord[] }>(r)
+  retryJob: (jobId: string) =>
+    fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" }).then((r) =>
+      handleJson<JobRecord>(r)
     ),
+  listJobs: (projectId: string, opts?: { limit?: number; offset?: number }) => {
+    const params = new URLSearchParams({ project_id: projectId });
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
+    return fetch(`/api/jobs?${params.toString()}`).then((r) =>
+      handleJson<JobListResponse>(r)
+    );
+  },
   listExports: (projectId: string) =>
     fetch(`/api/projects/${encodeURIComponent(projectId)}/exports`).then((r) =>
       handleJson<{ exports: ExportRecord[] }>(r)
