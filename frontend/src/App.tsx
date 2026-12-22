@@ -104,8 +104,18 @@ export default function App() {
       .catch((err) => setNotice({ kind: "error", text: (err as Error).message }));
 
     const es = new EventSource("/api/events");
-    es.addEventListener("connected", () => setSseConnected(true));
-    es.onerror = () => setSseConnected(false);
+    let sseDisconnected = false;
+    es.addEventListener("connected", () => {
+      setSseConnected(true);
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        useStudioStore.getState().refreshProjectData().catch(() => {});
+      }
+    });
+    es.onerror = () => {
+      sseDisconnected = true;
+      setSseConnected(false);
+    };
     const sseTypes = [
       "job_updated",
       "asset_created",

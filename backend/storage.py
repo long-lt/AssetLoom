@@ -8,6 +8,7 @@ Follows docs/SPEC_V3.md:
 """
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -501,21 +502,51 @@ class AssetLoomStore:
         self,
         project_id: str,
         character_id: Optional[str] = None,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
+        self.get_project(project_id)
+        norm_cid = normalize_optional_id(character_id, "character_id")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
+        params: List[Any] = [project_id]
+        where = "WHERE project_id = ?"
+        if norm_cid is not None:
+            where += " AND character_id = ?"
+            params.append(norm_cid)
+        sql = f"SELECT * FROM asset_versions {where} ORDER BY created_at ASC, rowid ASC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+        elif offset > 0:
+            sql += " LIMIT -1 OFFSET ?"
+            params.append(offset)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_asset(r) for r in rows]
+
+    def count_assets(
+        self,
+        project_id: str,
+        character_id: Optional[str] = None,
+    ) -> int:
         self.get_project(project_id)
         norm_cid = normalize_optional_id(character_id, "character_id")
         with self._lock, self._connect() as conn:
             if norm_cid is not None:
-                rows = conn.execute(
-                    "SELECT * FROM asset_versions WHERE project_id = ? AND character_id = ? ORDER BY created_at ASC",
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM asset_versions WHERE project_id = ? AND character_id = ?",
                     (project_id, norm_cid),
-                ).fetchall()
+                ).fetchone()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM asset_versions WHERE project_id = ? ORDER BY created_at ASC",
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM asset_versions WHERE project_id = ?",
                     (project_id,),
-                ).fetchall()
-        return [self._row_to_asset(r) for r in rows]
+                ).fetchone()
+        return int(row["cnt"])
 
     def approve_asset(
         self,
@@ -706,6 +737,20 @@ class AssetLoomStore:
         d["payload"] = json.loads(d.pop("payload_json"))
         return d
 
+    def _slim_job_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Store inline base64 PNGs in the blob store and keep only hashes in SQLite."""
+        slim = dict(payload)
+        for b64_key, hash_key in (
+            ("mask_b64", "mask_blob_hash"),
+            ("pose_skeleton_b64", "pose_skeleton_blob_hash"),
+        ):
+            raw_b64 = slim.pop(b64_key, None)
+            if raw_b64:
+                png_bytes = base64.b64decode(raw_b64)
+                digest, _, _ = self.write_blob(png_bytes)
+                slim[hash_key] = digest
+        return slim
+
     def create_job(
         self,
         project_id: str,
@@ -715,6 +760,7 @@ class AssetLoomStore:
     ) -> Dict[str, Any]:
         self.get_project(project_id)
         norm_cid = normalize_optional_id(character_id, "character_id")
+        slim_payload = self._slim_job_payload(payload)
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         now = utc_now()
         with self._lock, self._connect() as conn:
@@ -725,7 +771,7 @@ class AssetLoomStore:
                     result_asset_id, error_message, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, 'queued', ?, NULL, NULL, ?, ?)
                 """,
-                (job_id, project_id, norm_cid, job_type, json.dumps(payload, ensure_ascii=False), now, now),
+                (job_id, project_id, norm_cid, job_type, json.dumps(slim_payload, ensure_ascii=False), now, now),
             )
         return self.get_job(job_id)
 
@@ -757,16 +803,43 @@ class AssetLoomStore:
             raise KeyError(f"Unknown job_id: {job_id}")
         return self._row_to_job(row)
 
-    def list_jobs(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_jobs(
+        self,
+        project_id: Optional[str] = None,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
+        params: List[Any] = []
+        where = ""
+        if project_id:
+            where = "WHERE project_id = ?"
+            params.append(project_id)
+        sql = f"SELECT * FROM jobs {where} ORDER BY created_at DESC, rowid DESC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+        elif offset > 0:
+            sql += " LIMIT -1 OFFSET ?"
+            params.append(offset)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def count_jobs(self, project_id: Optional[str] = None) -> int:
         with self._lock, self._connect() as conn:
             if project_id:
-                rows = conn.execute(
-                    "SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC",
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM jobs WHERE project_id = ?",
                     (project_id,),
-                ).fetchall()
+                ).fetchone()
             else:
-                rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
-        return [self._row_to_job(r) for r in rows]
+                row = conn.execute("SELECT COUNT(*) AS cnt FROM jobs").fetchone()
+        return int(row["cnt"])
 
     def mark_interrupted_jobs_failed(self) -> int:
         """Mark any leftover queued/running jobs from a prior server run as failed."""

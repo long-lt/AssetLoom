@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -66,12 +67,44 @@ LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 MAX_B64_IMAGE_LEN = 44_000_000  # ~32 MiB decoded PNG
 
 
-class EventBroker:
-    """Thread-safe async pub/sub fan-out for SSE subscribers without busy-polling."""
+_SSE_STATUS_KEYS = (
+    "project_id",
+    "job_id",
+    "job_type",
+    "status",
+    "result_asset_id",
+    "error_message",
+    "asset_id",
+    "deleted_asset_id",
+    "character_id",
+    "kind",
+    "master_rev",
+    "export_id",
+    "package_id",
+    "package_type",
+    "created_at",
+    "updated_at",
+)
 
-    def __init__(self) -> None:
+
+def _slim_sse_event(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep SSE events status-only (never emit job payloads, manifests, or base64)."""
+    return {k: data[k] for k in _SSE_STATUS_KEYS if k in data}
+
+
+class EventBroker:
+    """Thread-safe async pub/sub fan-out for status-only SSE with bounded replay."""
+
+    def __init__(self, history_size: int = 200) -> None:
         self._lock = threading.Lock()
+        self._seq = 0
+        self._history: deque[Dict[str, Any]] = deque(maxlen=history_size)
         self._subscribers: List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]] = []
+
+    @property
+    def latest_event_id(self) -> int:
+        with self._lock:
+            return self._seq
 
     @staticmethod
     def _enqueue(q: asyncio.Queue[Dict[str, Any]], msg: Dict[str, Any]) -> None:
@@ -80,15 +113,23 @@ class EventBroker:
         except asyncio.QueueFull:
             pass
 
-    def publish(self, event: str, data: Dict[str, Any]) -> None:
-        msg = {"event": event, "data": data}
+    def publish(self, event: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        slim_data = _slim_sse_event(data)
         with self._lock:
+            self._seq += 1
+            msg = {"id": self._seq, "event": event, "data": slim_data}
+            self._history.append(msg)
             subs = list(self._subscribers)
         for loop, q in subs:
             try:
                 loop.call_soon_threadsafe(self._enqueue, q, msg)
             except RuntimeError:
                 pass
+        return msg
+
+    def replay_since(self, last_event_id: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [m for m in self._history if m["id"] > last_event_id]
 
     def subscribe(self) -> Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Dict[str, Any]]]:
         loop = asyncio.get_running_loop()
@@ -646,11 +687,24 @@ def create_app(
     def list_assets(
         project_id: str,
         character_id: Optional[str] = Query(default=None),
+        limit: Optional[int] = Query(default=None, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
     ) -> Dict[str, Any]:
         try:
+            total = store.count_assets(project_id, character_id=character_id)
+            items = store.list_assets(
+                project_id,
+                character_id=character_id,
+                limit=limit,
+                offset=offset,
+            )
             return {
                 "project_id": project_id,
-                "assets": store.list_assets(project_id, character_id=character_id),
+                "assets": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(items)) < total,
             }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1395,8 +1449,20 @@ def create_app(
         return job
 
     @app.get("/api/jobs")
-    def list_jobs(project_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
-        return {"jobs": store.list_jobs(project_id=project_id)}
+    def list_jobs(
+        project_id: Optional[str] = Query(default=None),
+        limit: Optional[int] = Query(default=None, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
+        total = store.count_jobs(project_id=project_id)
+        items = store.list_jobs(project_id=project_id, limit=limit, offset=offset)
+        return {
+            "jobs": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> Dict[str, Any]:
@@ -1417,19 +1483,51 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/events")
-    async def sse_events(request: FastAPIRequest) -> StreamingResponse:
+    async def sse_events(
+        request: FastAPIRequest,
+        last_event_id: Optional[str] = Query(default=None),
+    ) -> StreamingResponse:
+        raw_last = request.headers.get("last-event-id") or last_event_id
+        since_id: Optional[int] = None
+        if raw_last is not None:
+            try:
+                parsed_id = int(raw_last.strip())
+                if parsed_id >= 0:
+                    since_id = parsed_id
+            except ValueError:
+                since_id = None
         sub = broker.subscribe()
         _, async_queue = sub
 
         async def event_stream():
             try:
-                yield "event: connected\ndata: {\"status\": \"ok\"}\n\n"
+                yield "retry: 3000\n\n"
+                connected_payload = json.dumps(
+                    {"status": "ok", "latest_event_id": broker.latest_event_id},
+                    ensure_ascii=False,
+                )
+                yield f"event: connected\ndata: {connected_payload}\n\n"
+                replayed_max = since_id if since_id is not None else -1
+                if since_id is not None:
+                    for missed in broker.replay_since(since_id):
+                        replayed_max = max(replayed_max, int(missed["id"]))
+                        yield (
+                            f"id: {missed['id']}\n"
+                            f"event: {missed['event']}\n"
+                            f"data: {json.dumps(missed['data'], ensure_ascii=False)}\n\n"
+                        )
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
                         msg = await asyncio.wait_for(async_queue.get(), timeout=15.0)
-                        yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
+                        if since_id is not None and int(msg["id"]) <= replayed_max:
+                            continue
+                        yield (
+                            f"id: {msg['id']}\n"
+                            f"event: {msg['event']}\n"
+                            f"data: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
+                        )
                     except asyncio.TimeoutError:
                         yield ": keep-alive\n\n"
             finally:
