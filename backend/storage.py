@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -152,9 +153,33 @@ class AssetLoomStore:
         conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _immediate_transaction(self):
+        """Acquire a SQLite write lock before reading (safe across store instances)."""
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=10000;")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
 
@@ -267,6 +292,19 @@ class AssetLoomStore:
             job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs);").fetchall()}
             if "character_id" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN character_id TEXT;")
+            try:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_versions_approved_per_parent
+                    ON asset_versions(parent_version_id)
+                    WHERE status = 'approved' AND parent_version_id IS NOT NULL
+                    """
+                )
+            except sqlite3.IntegrityError:
+                # Legacy database already contains historical duplicate approvals for a
+                # parent_version_id; keep historical rows intact and rely on
+                # BEGIN IMMEDIATE idempotency checks in approve_asset().
+                pass
 
     def _blob_path(self, file_hash: str) -> Path:
         return self.blobs_dir / file_hash[:2] / f"{file_hash}.png"
@@ -484,87 +522,139 @@ class AssetLoomStore:
         asset_id: str,
         character_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create an immutable approved AssetVersion referencing the verified blob.
+        """Atomically and idempotently approve an AssetVersion.
 
-        Scales cleanly to multi-character projects by scoping `master_rev` per
-        `(project_id, character_id)` whenever `character_id` is assigned.
+        Safe across concurrent threads, processes, and independent
+        ``AssetLoomStore`` instances pointing at the same SQLite database.
+        Re-approving the same draft returns the exact same approved ``asset_id``
+        with a single ``master_rev`` increment. Distinct drafts with identical
+        pixel bytes (``file_hash``) remain separate approved versions.
         """
-        src = self.get_asset(asset_id)
         norm_cid = normalize_optional_id(character_id, "character_id")
-        src_cid = src.get("character_id")
-        if norm_cid and src_cid and norm_cid != src_cid:
+        initial_src = self.get_asset(asset_id)
+        initial_src_cid = normalize_optional_id(initial_src.get("character_id"), "character_id")
+        if norm_cid and initial_src_cid and norm_cid != initial_src_cid:
             raise ValueError(
-                f"Asset {asset_id} belongs to character {src_cid!r}, cannot approve as {norm_cid!r}"
+                f"Asset {asset_id} belongs to character {initial_src_cid!r}, cannot approve as {norm_cid!r}"
             )
-        resolved_cid = norm_cid or src_cid
-        if src["status"] == "approved" and src.get("character_id") == resolved_cid:
-            return src
-        # Verify blob integrity before locking as approved
-        self.read_blob_verified(src["file_hash"])
+        # Verify blob integrity before acquiring the SQLite write lock
+        self.read_blob_verified(initial_src["file_hash"])
+
         new_id = f"ast_{uuid.uuid4().hex[:12]}"
         now = utc_now()
-        with self._lock, self._connect() as conn:
-            master_rev = src["master_rev"]
-            master_sha256 = src["master_sha256"]
-            new_kind = src["kind"]
-            if src["kind"] in {"concept", "character_master", "edit"}:
-                new_kind = "character_master"
-                if resolved_cid is not None:
-                    row = conn.execute(
-                        """
-                        SELECT COALESCE(MAX(master_rev), 0) AS max_rev
-                        FROM asset_versions
-                        WHERE project_id = ? AND character_id = ? AND status = 'approved' AND kind = 'character_master'
-                        """,
-                        (src["project_id"], resolved_cid),
+        max_attempts = 6
+        for attempt in range(max_attempts):
+            try:
+                with self._lock, self._immediate_transaction() as conn:
+                    src_row = conn.execute(
+                        "SELECT * FROM asset_versions WHERE asset_id = ?",
+                        (asset_id,),
                     ).fetchone()
-                else:
-                    row = conn.execute(
+                    if src_row is None:
+                        raise KeyError(f"Unknown asset_id: {asset_id}")
+                    src = self._row_to_asset(src_row)
+                    src_cid = normalize_optional_id(src.get("character_id"), "character_id")
+                    if norm_cid and src_cid and norm_cid != src_cid:
+                        raise ValueError(
+                            f"Asset {asset_id} belongs to character {src_cid!r}, cannot approve as {norm_cid!r}"
+                        )
+                    resolved_cid = norm_cid or src_cid
+                    if src["status"] == "approved" and src_cid == resolved_cid:
+                        return src
+
+                    existing_row = conn.execute(
                         """
-                        SELECT COALESCE(MAX(master_rev), 0) AS max_rev
-                        FROM asset_versions
-                        WHERE project_id = ? AND character_id IS NULL AND status = 'approved' AND kind = 'character_master'
+                        SELECT * FROM asset_versions
+                        WHERE status = 'approved' AND parent_version_id = ?
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
                         """,
-                        (src["project_id"],),
+                        (src["asset_id"],),
                     ).fetchone()
-                master_rev = int(row["max_rev"]) + 1
-                master_sha256 = src["file_hash"]
-            conn.execute(
-                """
-                INSERT INTO asset_versions (
-                    asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
-                    seed, provider, model, master_rev, master_sha256,
-                    parent_version_id, reference_frame_id, action, mask_box_json,
-                    feather_px, generation_params_json, width, height, file_hash, created_at
-                ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    new_id,
-                    src["project_id"],
-                    resolved_cid,
-                    new_kind,
-                    src["prompt_raw"],
-                    src["prompt_sent"],
-                    src["seed"],
-                    src["provider"],
-                    src["model"],
-                    master_rev,
-                    master_sha256,
-                    src["asset_id"],
-                    src["reference_frame_id"],
-                    src["action"],
-                    json.dumps(src["mask_box"]) if src["mask_box"] is not None else None,
-                    src["feather_px"],
-                    json.dumps(src.get("generation_params") or {}, ensure_ascii=False)
-                    if src.get("generation_params")
-                    else None,
-                    src["width"],
-                    src["height"],
-                    src["file_hash"],
-                    now,
-                ),
-            )
-        return self.get_asset(new_id)
+                    if existing_row is not None:
+                        existing = self._row_to_asset(existing_row)
+                        existing_cid = normalize_optional_id(
+                            existing.get("character_id"), "character_id"
+                        )
+                        if norm_cid is not None and existing_cid != norm_cid:
+                            raise ValueError(
+                                f"Asset {asset_id} was already approved for character "
+                                f"{existing_cid!r}, cannot approve as {norm_cid!r}"
+                            )
+                        return existing
+
+                    master_rev = src["master_rev"]
+                    master_sha256 = src["master_sha256"]
+                    new_kind = src["kind"]
+                    if src["kind"] in {"concept", "character_master", "edit"}:
+                        new_kind = "character_master"
+                        if resolved_cid is not None:
+                            row = conn.execute(
+                                """
+                                SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                                FROM asset_versions
+                                WHERE project_id = ? AND character_id = ? AND status = 'approved' AND kind = 'character_master'
+                                """,
+                                (src["project_id"], resolved_cid),
+                            ).fetchone()
+                        else:
+                            row = conn.execute(
+                                """
+                                SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                                FROM asset_versions
+                                WHERE project_id = ? AND character_id IS NULL AND status = 'approved' AND kind = 'character_master'
+                                """,
+                                (src["project_id"],),
+                            ).fetchone()
+                        master_rev = int(row["max_rev"]) + 1
+                        master_sha256 = src["file_hash"]
+                    conn.execute(
+                        """
+                        INSERT INTO asset_versions (
+                            asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
+                            seed, provider, model, master_rev, master_sha256,
+                            parent_version_id, reference_frame_id, action, mask_box_json,
+                            feather_px, generation_params_json, width, height, file_hash, created_at
+                        ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_id,
+                            src["project_id"],
+                            resolved_cid,
+                            new_kind,
+                            src["prompt_raw"],
+                            src["prompt_sent"],
+                            src["seed"],
+                            src["provider"],
+                            src["model"],
+                            master_rev,
+                            master_sha256,
+                            src["asset_id"],
+                            src["reference_frame_id"],
+                            src["action"],
+                            json.dumps(src["mask_box"]) if src["mask_box"] is not None else None,
+                            src["feather_px"],
+                            json.dumps(src.get("generation_params") or {}, ensure_ascii=False)
+                            if src.get("generation_params")
+                            else None,
+                            src["width"],
+                            src["height"],
+                            src["file_hash"],
+                            now,
+                        ),
+                    )
+                    inserted_row = conn.execute(
+                        "SELECT * FROM asset_versions WHERE asset_id = ?",
+                        (new_id,),
+                    ).fetchone()
+                    return self._row_to_asset(inserted_row)
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < max_attempts - 1:
+                    time.sleep(0.02 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError(f"Failed to approve asset {asset_id} after {max_attempts} attempts")
 
     def delete_draft_asset(self, asset_id: str) -> Dict[str, Any]:
         """Delete a draft AssetVersion while strictly protecting approved assets and lineage."""
