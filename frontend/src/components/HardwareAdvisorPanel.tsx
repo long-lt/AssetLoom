@@ -11,7 +11,7 @@ interface Props {
 
 const STYLE_OPTIONS = [
   { id: "cel_shading", label: "Cartoon Cel-Shading (viền dày)" },
-  { id: "painterly", label: "Vẽ tay Painterly (SVHK)" },
+  { id: "painterly", label: "Vẽ tay Painterly" },
   { id: "chibi", label: "Chibi (2–3 đầu)" },
   { id: "pixel_art", label: "Pixel Art / Retro" },
 ];

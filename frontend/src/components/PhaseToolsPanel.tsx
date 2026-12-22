@@ -9,6 +9,7 @@ import {
   QAReport,
   StudioPackageRecord,
 } from "../api";
+import { NEUTRAL_PROJECT_DEFAULTS } from "../projectPresets";
 import type { MaskSelection } from "./MaskCanvas";
 
 const DEFAULT_ACTIONS = ["idle", "attack", "skill", "hit", "victory", "death"];
@@ -53,14 +54,14 @@ export function PhaseToolsPanel({
   const [qaReport, setQaReport] = useState<QAReport | null>(null);
   const [paletteText, setPaletteText] = useState("#2B4C7E,#D9A441,#8C2D19");
 
-  const [charId, setCharId] = useState("VN-029");
-  const [charName, setCharName] = useState("Lý Thường Kiệt");
-  const [charPrompt, setCharPrompt] = useState("Vietnamese Song-era general, teal armor, antique bronze sword");
+  const [charId, setCharId] = useState(NEUTRAL_PROJECT_DEFAULTS.characterId);
+  const [charName, setCharName] = useState(NEUTRAL_PROJECT_DEFAULTS.characterName);
+  const [charPrompt, setCharPrompt] = useState(NEUTRAL_PROJECT_DEFAULTS.characterPrompt);
   const [turnaroundIds, setTurnaroundIds] = useState<string[]>([]);
   const [atlasClipName, setAtlasClipName] = useState("idle");
   const [atlasClips, setAtlasClips] = useState<Record<string, string[]>>({});
 
-  const [vfxSkill, setVfxSkill] = useState("Nam Quốc Sơn Hà");
+  const [vfxSkill, setVfxSkill] = useState(NEUTRAL_PROJECT_DEFAULTS.vfxSkill);
   const [vfxMotif, setVfxMotif] = useState("wave");
   const [sliceLeft, setSliceLeft] = useState(16);
   const [sliceRight, setSliceRight] = useState(16);
@@ -258,7 +259,7 @@ export function PhaseToolsPanel({
               <input
                 value={charId}
                 onChange={(e) => setCharId(e.target.value)}
-                placeholder="Mã nhân vật (vd: VN-029)"
+                placeholder="Mã nhân vật (vd: hero_01)"
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5"
               />
               <input

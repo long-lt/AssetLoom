@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  getProjectPreset,
+  NEUTRAL_PROJECT_DEFAULTS,
+  SU_VIET_SAMPLE_PRESET,
+} from "../src/projectPresets.ts";
+import {
   isCurrentRefresh,
   reconcileComparisonSelection,
   shouldHandleProjectEvent,
@@ -41,4 +46,19 @@ test("SSE project filter ignores cross-project events and accepts matching or gl
   assert.equal(shouldHandleProjectEvent("p1", { project_id: "p2" }), false);
   assert.equal(shouldHandleProjectEvent("p1", { project_id: "p1" }), true);
   assert.equal(shouldHandleProjectEvent("p1", {}), true);
+});
+
+test("default new-project preset is neutral and Su Viet sample is explicit opt-in", () => {
+  const neutral = getProjectPreset("neutral");
+  const serialized = JSON.stringify(neutral).toLowerCase();
+  for (const forbidden of ["svhk", "sử việt", "vn-029", "lý thường kiệt", "nam quốc sơn hà"]) {
+    assert.equal(serialized.includes(forbidden), false, `unexpected sample token: ${forbidden}`);
+  }
+  assert.equal(neutral.projectId, NEUTRAL_PROJECT_DEFAULTS.projectId);
+  assert.equal(neutral.style, "cel_shading");
+
+  const sample = getProjectPreset("su_viet");
+  assert.deepEqual(sample, SU_VIET_SAMPLE_PRESET);
+  assert.equal(sample.projectId, "svhk_pilot");
+  assert.equal(sample.characterId, "VN-029");
 });

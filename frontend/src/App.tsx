@@ -4,6 +4,7 @@ import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
 import { PhaseToolsPanel } from "./components/PhaseToolsPanel";
 import { VersionCompare } from "./components/VersionCompare";
+import { getProjectPreset, NEUTRAL_PROJECT_DEFAULTS } from "./projectPresets";
 import { useStudioStore } from "./store";
 
 const DEFAULT_ACTIONS = ["idle", "attack", "skill", "hit", "victory", "death"];
@@ -11,20 +12,20 @@ const DEFAULT_ACTIONS = ["idle", "attack", "skill", "hit", "victory", "death"];
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
-  const [hwStyle, setHwStyle] = useState("painterly");
+  const [hwStyle, setHwStyle] = useState<string>(NEUTRAL_PROJECT_DEFAULTS.style);
   const [hwReport, setHwReport] = useState<HardwareReport | null>(null);
   const [selectedModelId, setSelectedModelId] = useState("");
   const [poseAction, setPoseAction] = useState("attack");
 
-  const [newProjId, setNewProjId] = useState("svhk_pilot");
-  const [newProjName, setNewProjName] = useState("Sử Việt: Hào Kiệt");
-  const [newEngine, setNewEngine] = useState("Godot 4");
-  const [newCellSize, setNewCellSize] = useState(320);
-  const [newFps, setNewFps] = useState(20);
-  const [newRosterSize, setNewRosterSize] = useState(10);
-  const [newGpuBudget, setNewGpuBudget] = useState(10);
-  const [newReviewBudget, setNewReviewBudget] = useState(5);
-  const [prompt, setPrompt] = useState("Vietnamese historical general, painterly 2D mobile game concept");
+  const [newProjId, setNewProjId] = useState(NEUTRAL_PROJECT_DEFAULTS.projectId);
+  const [newProjName, setNewProjName] = useState(NEUTRAL_PROJECT_DEFAULTS.projectName);
+  const [newEngine, setNewEngine] = useState<string>(NEUTRAL_PROJECT_DEFAULTS.engine);
+  const [newCellSize, setNewCellSize] = useState(NEUTRAL_PROJECT_DEFAULTS.cellSize);
+  const [newFps, setNewFps] = useState(NEUTRAL_PROJECT_DEFAULTS.fps);
+  const [newRosterSize, setNewRosterSize] = useState(NEUTRAL_PROJECT_DEFAULTS.rosterSize);
+  const [newGpuBudget, setNewGpuBudget] = useState(NEUTRAL_PROJECT_DEFAULTS.gpuBudget);
+  const [newReviewBudget, setNewReviewBudget] = useState(NEUTRAL_PROJECT_DEFAULTS.reviewBudget);
+  const [prompt, setPrompt] = useState(NEUTRAL_PROJECT_DEFAULTS.prompt);
   const [negativePrompt, setNegativePrompt] = useState(
     "backdrop, ground shadow, cropped feet, blurry, watermark, text"
   );
@@ -491,6 +492,27 @@ export default function App() {
                 />
               </div>
               <button
+                type="button"
+                onClick={() => {
+                  const preset = getProjectPreset("su_viet");
+                  setNewProjId(preset.projectId);
+                  setNewProjName(preset.projectName);
+                  setHwStyle(preset.style);
+                  setNewEngine(preset.engine);
+                  setNewCellSize(preset.cellSize);
+                  setNewFps(preset.fps);
+                  setNewRosterSize(preset.rosterSize);
+                  setNewGpuBudget(preset.gpuBudget);
+                  setNewReviewBudget(preset.reviewBudget);
+                  setPrompt(preset.prompt);
+                  setActiveCharacterId(preset.characterId);
+                  setNotice({ kind: "info", text: "Đã nạp mẫu Sử Việt (chưa tự tạo dự án)." });
+                }}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-700"
+              >
+                Nạp mẫu Sử Việt
+              </button>
+              <button
                 type="submit"
                 className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
               >
@@ -545,7 +567,7 @@ export default function App() {
                     <input
                       value={activeCharacterId}
                       onChange={(e) => setActiveCharacterId(e.target.value)}
-                      placeholder="vd: VN-029"
+                      placeholder="vd: hero_01"
                       list="character-bible-ids"
                       className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
                     />
