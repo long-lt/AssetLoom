@@ -532,54 +532,137 @@ def export_godot_character_bundle(
         {
             "offset_x": offset_x,
             "offset_y": offset_y,
-            "clips": {k: {"fps": float(v["fps"]), "loop": bool(v["loop"]), "frames": len(v["frames"])} for k, v in anims_dict.items()},
+            "clips": {
+                k: {
+                    "fps": float(v["fps"]),
+                    "loop": bool(v["loop"]),
+                    "frames": len(v["frames"]),
+                    "frame_regions": [
+                        [
+                            int(frames_dict[fid]["frame"]["x"]),
+                            int(frames_dict[fid]["frame"]["y"]),
+                            int(frames_dict[fid]["frame"]["w"]),
+                            int(frames_dict[fid]["frame"]["h"]),
+                        ]
+                        for fid in v["frames"]
+                    ],
+                }
+                for k, v in anims_dict.items()
+            },
         },
         ensure_ascii=False,
     )
     verify_gd_path.write_text(
         "extends SceneTree\n"
         f'const EXPECTED_JSON := {json.dumps(expected_checks)}\n\n'
+        "func _fail(node: Node, msg: String) -> void:\n"
+        "\tif node != null:\n"
+        "\t\tnode.free()\n"
+        "\tpush_error(msg)\n"
+        "\tquit(1)\n\n"
         "func _init() -> void:\n"
         "\tvar expected: Dictionary = JSON.parse_string(EXPECTED_JSON)\n"
         '\tvar packed: PackedScene = load("res://character.tscn")\n'
         "\tif packed == null:\n"
-        '\t\tpush_error("Failed to load res://character.tscn")\n'
-        "\t\tquit(1)\n"
+        '\t\t_fail(null, "Failed to load res://character.tscn")\n'
         "\t\treturn\n"
         "\tvar node := packed.instantiate() as AnimatedSprite2D\n"
         "\tif node == null or not node.centered:\n"
-        '\t\tpush_error("AnimatedSprite2D invalid or centered != true")\n'
-        "\t\tquit(1)\n"
+        '\t\t_fail(node, "AnimatedSprite2D invalid or centered != true")\n'
         "\t\treturn\n"
         '\tif absf(node.offset.x - float(expected["offset_x"])) > 0.01 or absf(node.offset.y - float(expected["offset_y"])) > 0.01:\n'
-        '\t\tpush_error("Pivot offset mismatch: %s" % [node.offset])\n'
-        "\t\tquit(1)\n"
+        '\t\t_fail(node, "Pivot offset mismatch: %s" % [node.offset])\n'
         "\t\treturn\n"
         '\tvar tex: Texture2D = load("res://atlas.png")\n'
-        "\tif tex == null or tex.get_image().detect_alpha() == Image.ALPHA_NONE:\n"
-        '\t\tpush_error("atlas.png missing alpha channel")\n'
-        "\t\tquit(1)\n"
+        "\tif tex == null:\n"
+        '\t\t_fail(node, "Failed to load res://atlas.png")\n'
         "\t\treturn\n"
+        "\tvar img: Image = tex.get_image()\n"
+        "\tif img == null:\n"
+        '\t\t_fail(node, "atlas.png returned null Image")\n'
+        "\t\treturn\n"
+        "\tvar alpha_mode: int = img.detect_alpha()\n"
+        "\tif alpha_mode == Image.ALPHA_NONE:\n"
+        '\t\t_fail(node, "atlas.png missing alpha channel")\n'
+        "\t\treturn\n"
+        '\tvar alpha_mode_name := "ALPHA_NONE"\n'
+        "\tif alpha_mode == Image.ALPHA_BIT:\n"
+        '\t\talpha_mode_name = "ALPHA_BIT"\n'
+        "\telif alpha_mode == Image.ALPHA_BLEND:\n"
+        '\t\talpha_mode_name = "ALPHA_BLEND"\n'
         "\tvar sf: SpriteFrames = node.sprite_frames\n"
+        "\tif sf == null:\n"
+        '\t\t_fail(node, "AnimatedSprite2D missing SpriteFrames")\n'
+        "\t\treturn\n"
         '\tvar clips: Dictionary = expected["clips"]\n'
+        "\tvar clips_evidence: Dictionary = {}\n"
         "\tfor clip_name in clips.keys():\n"
-        "\t\tif not sf.has_animation(clip_name):\n"
-        '\t\t\tpush_error("Missing animation: %s" % clip_name)\n'
-        "\t\t\tquit(1)\n"
+        "\t\tvar anim_sn := StringName(clip_name)\n"
+        "\t\tif not sf.has_animation(anim_sn):\n"
+        '\t\t\t_fail(node, "Missing animation: %s" % clip_name)\n'
         "\t\t\treturn\n"
         "\t\tvar cfg: Dictionary = clips[clip_name]\n"
-        '\t\tif absf(sf.get_animation_speed(clip_name) - float(cfg["fps"])) > 0.01:\n'
-        '\t\t\tpush_error("FPS mismatch for %s" % clip_name)\n'
-        "\t\t\tquit(1)\n"
+        "\t\tvar actual_fps: float = sf.get_animation_speed(anim_sn)\n"
+        '\t\tif absf(actual_fps - float(cfg["fps"])) > 0.01:\n'
+        '\t\t\t_fail(node, "FPS mismatch for %s: got %s expected %s" % [clip_name, actual_fps, cfg["fps"]])\n'
         "\t\t\treturn\n"
-        '\t\tif sf.get_animation_loop(clip_name) != bool(cfg["loop"]):\n'
-        '\t\t\tpush_error("Loop mismatch for %s" % clip_name)\n'
-        "\t\t\tquit(1)\n"
+        "\t\tvar actual_loop: bool = sf.get_animation_loop(anim_sn)\n"
+        '\t\tif actual_loop != bool(cfg["loop"]):\n'
+        '\t\t\t_fail(node, "Loop mismatch for %s: got %s expected %s" % [clip_name, actual_loop, cfg["loop"]])\n'
         "\t\t\treturn\n"
-        '\t\tif sf.get_frame_count(clip_name) != int(cfg["frames"]):\n'
-        '\t\t\tpush_error("Frame count mismatch for %s" % clip_name)\n'
-        "\t\t\tquit(1)\n"
+        "\t\tvar actual_count: int = sf.get_frame_count(anim_sn)\n"
+        '\t\tif actual_count != int(cfg["frames"]):\n'
+        '\t\t\t_fail(node, "Frame count mismatch for %s: got %d expected %d" % [clip_name, actual_count, int(cfg["frames"])])\n'
         "\t\t\treturn\n"
+        '\t\tvar expected_regions: Array = cfg["frame_regions"]\n'
+        "\t\tvar actual_regions: Array = []\n"
+        "\t\tfor i in range(actual_count):\n"
+        "\t\t\tvar frame_tex := sf.get_frame_texture(anim_sn, i) as AtlasTexture\n"
+        "\t\t\tif frame_tex == null or frame_tex.atlas == null:\n"
+        '\t\t\t\t_fail(node, "Invalid AtlasTexture for %s frame %d" % [clip_name, i])\n'
+        "\t\t\t\treturn\n"
+        "\t\t\tvar r: Rect2 = frame_tex.region\n"
+        "\t\t\tvar exp_r: Array = expected_regions[i]\n"
+        "\t\t\tif absf(r.position.x - float(exp_r[0])) > 0.01 or absf(r.position.y - float(exp_r[1])) > 0.01 or absf(r.size.x - float(exp_r[2])) > 0.01 or absf(r.size.y - float(exp_r[3])) > 0.01:\n"
+        '\t\t\t\t_fail(node, "Frame region mismatch for %s frame %d: got %s expected %s" % [clip_name, i, r, exp_r])\n'
+        "\t\t\t\treturn\n"
+        "\t\t\tactual_regions.append([int(round(r.position.x)), int(round(r.position.y)), int(round(r.size.x)), int(round(r.size.y))])\n"
+        "\t\tnode.play(anim_sn)\n"
+        "\t\tvar playback_ok: bool = node.is_playing() and node.animation == anim_sn\n"
+        "\t\tfor i in range(actual_count):\n"
+        "\t\t\tnode.frame = i\n"
+        "\t\t\tvar cur_tex := sf.get_frame_texture(node.animation, node.frame) as AtlasTexture\n"
+        "\t\t\tif node.frame != i or cur_tex == null:\n"
+        "\t\t\t\tplayback_ok = false\n"
+        "\t\t\t\tbreak\n"
+        "\t\t\tvar cr: Rect2 = cur_tex.region\n"
+        "\t\t\tvar exp_cr: Array = expected_regions[i]\n"
+        "\t\t\tif absf(cr.position.x - float(exp_cr[0])) > 0.01 or absf(cr.position.y - float(exp_cr[1])) > 0.01 or absf(cr.size.x - float(exp_cr[2])) > 0.01 or absf(cr.size.y - float(exp_cr[3])) > 0.01:\n"
+        "\t\t\t\tplayback_ok = false\n"
+        "\t\t\t\tbreak\n"
+        "\t\tnode.stop()\n"
+        "\t\tif not playback_ok:\n"
+        '\t\t\t_fail(node, "Playback verification failed for %s" % clip_name)\n'
+        "\t\t\treturn\n"
+        "\t\tclips_evidence[clip_name] = {\n"
+        '\t\t\t"fps": actual_fps,\n'
+        '\t\t\t"loop": actual_loop,\n'
+        '\t\t\t"frame_count": actual_count,\n'
+        '\t\t\t"frame_regions": actual_regions,\n'
+        '\t\t\t"playback_verified": playback_ok,\n'
+        "\t\t}\n"
+        "\tvar evidence: Dictionary = {\n"
+        '\t\t"godot_version": str(Engine.get_version_info()["string"]),\n'
+        '\t\t"centered": node.centered,\n'
+        '\t\t"offset": [node.offset.x, node.offset.y],\n'
+        '\t\t"alpha_detected": alpha_mode != Image.ALPHA_NONE,\n'
+        '\t\t"alpha_mode": alpha_mode,\n'
+        '\t\t"alpha_mode_name": alpha_mode_name,\n'
+        '\t\t"atlas_size": [tex.get_width(), tex.get_height()],\n'
+        '\t\t"clips": clips_evidence,\n'
+        "\t}\n"
+        "\tnode.free()\n"
+        '\tprint("GODOT_IMPORT_EVIDENCE:" + JSON.stringify(evidence))\n'
         '\tprint("GODOT_IMPORT_SMOKE_OK")\n'
         "\tquit(0)\n",
         encoding="utf-8",
@@ -645,23 +728,44 @@ def run_godot_import_smoke(bundle_dir: Path, *, timeout_s: int = 30) -> Dict[str
         }
 
     try:
+        ver_info_proc = subprocess.run(
+            [godot_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=min(timeout_s, 15),
+        )
+        godot_version = (ver_info_proc.stdout or ver_info_proc.stderr).strip()
         imp_proc = subprocess.run(
-            [godot_bin, "--headless", "--path", str(bdir), "--quit"],
+            [godot_bin, "--headless", "--import", "--path", str(bdir)],
             capture_output=True,
             text=True,
             timeout=timeout_s,
         )
+        atlas_imported_file_exists = (bdir / "atlas.png.import").is_file()
         ver_proc = subprocess.run(
             [godot_bin, "--headless", "--path", str(bdir), "--script", "res://verify_import.gd"],
             capture_output=True,
             text=True,
             timeout=timeout_s,
         )
+        evidence: Optional[Dict[str, Any]] = None
+        for line in ver_proc.stdout.splitlines():
+            if line.startswith("GODOT_IMPORT_EVIDENCE:"):
+                raw = line[len("GODOT_IMPORT_EVIDENCE:"):].strip()
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        evidence = parsed
+                except json.JSONDecodeError:
+                    evidence = None
+                break
         verified = (
             static_ok
+            and atlas_imported_file_exists
             and imp_proc.returncode == 0
             and ver_proc.returncode == 0
             and "GODOT_IMPORT_SMOKE_OK" in (ver_proc.stdout + ver_proc.stderr)
+            and isinstance(evidence, dict)
         )
         return {
             "static_bundle_valid": static_ok,
@@ -669,12 +773,17 @@ def run_godot_import_smoke(bundle_dir: Path, *, timeout_s: int = 30) -> Dict[str
             "has_transparent_alpha": has_alpha,
             "godot_binary_found": True,
             "godot_binary_path": godot_bin,
+            "godot_version": godot_version,
+            "atlas_imported_file_exists": atlas_imported_file_exists,
             "godot_editor_verified": verified,
             "import_exit_code": imp_proc.returncode,
             "verify_exit_code": ver_proc.returncode,
+            "evidence": evidence,
+            "import_stdout": imp_proc.stdout.strip(),
+            "import_stderr": imp_proc.stderr.strip(),
             "verify_stdout": ver_proc.stdout.strip(),
             "verify_stderr": ver_proc.stderr.strip(),
-            "reason": "OK" if verified else "Godot headless import smoke failed; inspect verify stdout/stderr.",
+            "reason": "OK" if verified else "Godot headless import smoke failed; inspect import/verify stdout/stderr.",
         }
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {

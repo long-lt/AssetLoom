@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -95,6 +96,116 @@ class TestGodotCharacterExport(unittest.TestCase):
             if not smoke["godot_binary_found"]:
                 self.assertFalse(smoke["godot_editor_verified"])
                 self.assertIn("no editor signoff fabricated", smoke["reason"].lower())
+            else:
+                self.assertTrue(smoke["godot_editor_verified"], msg=str(smoke))
+                self.assertTrue(smoke["atlas_imported_file_exists"])
+                self.assertTrue(bool(smoke["godot_version"]))
+                self.assertEqual(smoke["import_exit_code"], 0)
+                self.assertEqual(smoke["verify_exit_code"], 0)
+                evidence = smoke["evidence"]
+                self.assertIsInstance(evidence, dict)
+                self.assertTrue(evidence["alpha_detected"])
+                self.assertTrue(evidence["centered"])
+                self.assertEqual(evidence["offset"], [0.0, -112.0])
+                idle_ev = evidence["clips"]["idle"]
+                self.assertEqual(idle_ev["fps"], 8.0)
+                self.assertTrue(idle_ev["loop"])
+                self.assertEqual(idle_ev["frame_count"], 1)
+                self.assertTrue(idle_ev["playback_verified"])
+                self.assertEqual(len(idle_ev["frame_regions"]), 1)
+                attack_ev = evidence["clips"]["attack"]
+                self.assertEqual(attack_ev["fps"], 16.0)
+                self.assertFalse(attack_ev["loop"])
+                self.assertEqual(attack_ev["frame_count"], 2)
+                self.assertTrue(attack_ev["playback_verified"])
+                self.assertEqual(len(attack_ev["frame_regions"]), 2)
+                self.assertNotEqual(attack_ev["frame_regions"][0], attack_ev["frame_regions"][1])
+
+    def test_godot_import_smoke_uses_import_flag_and_parses_evidence(self) -> None:
+        master_png = _make_hero_png()
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = export_godot_character_bundle(
+                out_dir=Path(tmp) / "godot_exports",
+                project_id="proj_mock_godot",
+                character_name="HeroMock",
+                base_png=master_png,
+                cell_size=256,
+                pivot=(0.5, 0.9375),
+                fps=12,
+            )
+            bdir = Path(bundle["bundle_dir"])
+            calls: list[list[str]] = []
+            sample_evidence = {
+                "godot_version": "4.8-stable (official)",
+                "centered": True,
+                "offset": [0.0, -112.0],
+                "alpha_detected": True,
+                "alpha_mode": 1,
+                "alpha_mode_name": "ALPHA_BIT",
+                "atlas_size": [256, 256],
+                "clips": {
+                    "idle": {
+                        "fps": 8.0,
+                        "loop": True,
+                        "frame_count": 1,
+                        "frame_regions": [[0, 0, 256, 256]],
+                        "playback_verified": True,
+                    }
+                },
+            }
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="4.8.stable.official.6b1d9928d\n", stderr="")
+                if "--import" in cmd:
+                    (bdir / "atlas.png.import").write_text("[remap]\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="imported\n", stderr="")
+                if "--script" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=f"GODOT_IMPORT_EVIDENCE:{json.dumps(sample_evidence)}\nGODOT_IMPORT_SMOKE_OK\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with patch("backend.phase4_6._find_godot_binary", return_value="fake_godot"), patch(
+                "backend.phase4_6.subprocess.run", side_effect=fake_run
+            ):
+                smoke = run_godot_import_smoke(bdir)
+
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0], ["fake_godot", "--version"])
+            self.assertEqual(calls[1], ["fake_godot", "--headless", "--import", "--path", str(bdir)])
+            self.assertEqual(calls[2], ["fake_godot", "--headless", "--path", str(bdir), "--script", "res://verify_import.gd"])
+            self.assertTrue(smoke["godot_editor_verified"])
+            self.assertTrue(smoke["atlas_imported_file_exists"])
+            self.assertEqual(smoke["godot_version"], "4.8.stable.official.6b1d9928d")
+            self.assertEqual(smoke["evidence"], sample_evidence)
+
+            # Missing atlas.png.import must fail verification honestly even if exit codes are 0.
+            (bdir / "atlas.png.import").unlink()
+
+            def fake_run_no_import_file(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="4.8.stable.official.6b1d9928d\n", stderr="")
+                if "--import" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=f"GODOT_IMPORT_EVIDENCE:{json.dumps(sample_evidence)}\nGODOT_IMPORT_SMOKE_OK\n",
+                    stderr="",
+                )
+
+            with patch("backend.phase4_6._find_godot_binary", return_value="fake_godot"), patch(
+                "backend.phase4_6.subprocess.run", side_effect=fake_run_no_import_file
+            ):
+                smoke_missing = run_godot_import_smoke(bdir)
+
+            self.assertFalse(smoke_missing["atlas_imported_file_exists"])
+            self.assertFalse(smoke_missing["godot_editor_verified"])
 
     def test_missing_godot_binary_never_fabricates_editor_signoff(self) -> None:
         master_png = _make_hero_png()
