@@ -326,10 +326,13 @@ async function runJobsFlow(cdp) {
     const btn = document.querySelector('[data-testid="retry-job-${queuedId}"]');
     if (!btn) throw new Error('Missing retry button for cancelled job');
     btn.click();
-    const [r1, r2] = await Promise.all([
-      fetch('/api/jobs/${queuedId}/retry', { method: 'POST' }).then((r) => r.json()),
-      fetch('/api/jobs/${queuedId}/retry', { method: 'POST' }).then((r) => r.json()),
-    ]);
+    const postRetry = async () => {
+      const r = await fetch('/api/jobs/${queuedId}/retry', { method: 'POST' });
+      const text = await r.text();
+      if (!r.ok) throw new Error('Cancelled retry HTTP ' + r.status + ': ' + text);
+      return JSON.parse(text);
+    };
+    const [r1, r2] = await Promise.all([postRetry(), postRetry()]);
     return { id1: r1.job_id, id2: r2.job_id };
   })()`);
   if (!dupCancelResp.id1 || dupCancelResp.id1 !== dupCancelResp.id2) {
@@ -350,8 +353,10 @@ async function runJobsFlow(cdp) {
     const btn = document.querySelector('[data-testid="retry-job-${cfg.legacyJobId}"]');
     if (!btn) throw new Error('Missing retry button for legacy job');
     btn.click();
-    const r = await fetch('/api/jobs/${cfg.legacyJobId}/retry', { method: 'POST' }).then((x) => x.json());
-    return r;
+    const r = await fetch('/api/jobs/${cfg.legacyJobId}/retry', { method: 'POST' });
+    const text = await r.text();
+    if (!r.ok) throw new Error('Legacy retry HTTP ' + r.status + ': ' + text);
+    return JSON.parse(text);
   })()`);
   const legacyRetryId = dupLegacyResp.job_id;
   await cdp.waitFor(
@@ -411,10 +416,13 @@ async function runJobsFlow(cdp) {
     const btn = document.querySelector('[data-testid="retry-job-${cfg.page2SseJobId}"]');
     if (!btn) throw new Error('Missing retry button for page-2 job');
     btn.click();
-    const [r1, r2] = await Promise.all([
-      fetch('/api/jobs/${cfg.page2SseJobId}/retry', { method: 'POST' }).then((r) => r.json()),
-      fetch('/api/jobs/${cfg.page2SseJobId}/retry', { method: 'POST' }).then((r) => r.json()),
-    ]);
+    const postRetry = async () => {
+      const r = await fetch('/api/jobs/${cfg.page2SseJobId}/retry', { method: 'POST' });
+      const text = await r.text();
+      if (!r.ok) throw new Error('Page-2 retry HTTP ' + r.status + ': ' + text);
+      return JSON.parse(text);
+    };
+    const [r1, r2] = await Promise.all([postRetry(), postRetry()]);
     return { id1: r1.job_id, id2: r2.job_id };
   })()`);
   if (!dupPage2Resp.id1 || dupPage2Resp.id1 !== dupPage2Resp.id2) {
