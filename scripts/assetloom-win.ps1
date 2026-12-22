@@ -153,14 +153,42 @@ function Wait-HttpOk {
 }
 
 function Stop-ProcessTree {
-    param([System.Diagnostics.Process]$Proc)
+    param(
+        [System.Diagnostics.Process]$Proc,
+        [int]$WaitMs = 3000
+    )
     if ($null -eq $Proc) { return }
     try {
+        if ($Proc.HasExited) { return }
+        # Terminate only the owned child PID directly first (avoids unbounded
+        # WMI/RPC hangs observed with `taskkill.exe /T` in restricted environments).
+        try { Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+        try {
+            if (-not $Proc.HasExited) { $Proc.Kill() }
+        } catch {}
+        try {
+            if ($Proc.WaitForExit($WaitMs)) { return }
+        } catch {}
+        # Bounded taskkill fallback strictly for the owned PID if still alive.
         if (-not $Proc.HasExited) {
-            & taskkill.exe /PID $Proc.Id /T /F 2>$null | Out-Null
+            $tk = $null
+            try {
+                $tk = Start-Process -FilePath "taskkill.exe" -ArgumentList @("/PID", "$($Proc.Id)", "/T", "/F") `
+                    -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+                if ($null -ne $tk) {
+                    if (-not $tk.WaitForExit($WaitMs)) {
+                        try { Stop-Process -Id $tk.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                }
+            } catch {
+                if ($null -ne $tk) {
+                    try { Stop-Process -Id $tk.Id -Force -ErrorAction SilentlyContinue } catch {}
+                }
+            }
+            try { [void]$Proc.WaitForExit(1000) } catch {}
         }
     } catch {
-        try { Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+        # Best-effort bounded cleanup for owned child only
     }
 }
 

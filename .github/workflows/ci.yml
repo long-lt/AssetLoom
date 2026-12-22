@@ -90,8 +90,16 @@ jobs:
           $smokeData = Join-Path $env:RUNNER_TEMP "assetloom-ci-smoke"
           .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Seed synthetic SQLite project row before rerun (never real data)
+          & .\.venv\Scripts\python.exe -c "from pathlib import Path; from backend.storage import AssetLoomStore; s = AssetLoomStore(Path(r'$smokeData')); s.create_project(project_id='win_ci_synthetic_rerun', name='CI Rerun Check', style_guide_id='sg_ci', cell_size=256, fps=12)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Safe rerun check: must reuse venv, node_modules, and SQLite DB cleanly
-          .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60
+          $rerunOut = .\assetloom.cmd -SmokeOnly -DataDir $smokeData -WorkerPort 19770 -BackendPort 19780 -FrontendPort 15173 -TimeoutSec 60 | Tee-Object -Variable _rerunLines | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($rerunOut -notmatch '"reused_existing_db":\s*true') { throw "Expected reused_existing_db=true on rerun" }
+          if ($rerunOut -notmatch 'Reusing existing Python environment') { throw "Expected venv reuse message on rerun" }
+          if ($rerunOut -notmatch 'Reusing existing frontend/node_modules') { throw "Expected node_modules reuse message on rerun" }
+          & .\.venv\Scripts\python.exe -c "from pathlib import Path; from backend.storage import AssetLoomStore; s = AssetLoomStore(Path(r'$smokeData')); p = s.get_project('win_ci_synthetic_rerun'); assert p['name'] == 'CI Rerun Check', p"
           exit $LASTEXITCODE
       - name: Upload Windows smoke logs
         if: always()

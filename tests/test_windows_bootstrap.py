@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -204,6 +205,120 @@ class TestWindowsBootstrapScript(unittest.TestCase):
                 self.assertRegex(digest, r"^[0-9a-f]{64}$")
             sample.unlink()
             self.assertFalse(sample.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows smoke rerun persistence check")
+    def test_smoke_rerun_retains_synthetic_sqlite_project_and_reuses_dependencies(self) -> None:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell executable not found")
+        venv_dir = Path(sys.executable).resolve().parent.parent
+        if not (venv_dir / "Scripts" / "python.exe").is_file():
+            self.skipTest("Existing Windows virtualenv not found at sys.executable parent")
+
+        from backend.storage import AssetLoomStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "synthetic-smoke-data"
+            env = dict(os.environ)
+            env["NO_PROXY"] = "127.0.0.1,localhost"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            def _run_smoke(worker_port: str, backend_port: str) -> tuple[str, dict]:
+                proc = subprocess.run(
+                    [
+                        ps,
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(SCRIPT_PATH),
+                        "-SmokeOnly",
+                        "-SkipFrontend",
+                        "-SkipInstall",
+                        "-DataDir",
+                        str(data_dir),
+                        "-VenvDir",
+                        str(venv_dir),
+                        "-WorkerPort",
+                        worker_port,
+                        "-BackendPort",
+                        backend_port,
+                        "-TimeoutSec",
+                        "45",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=90,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+                match = re.search(r"\{.*\}", proc.stdout, re.DOTALL)
+                self.assertIsNotNone(match, msg=f"Missing smoke JSON summary in:\n{proc.stdout}")
+                return proc.stdout, json.loads(match.group(0))  # type: ignore[union-attr]
+
+            # Run 1: creates synthetic DB and reuses existing venv without pip install
+            out1, sum1 = _run_smoke("19775", "19785")
+            self.assertFalse(sum1["reused_existing_db"])
+            self.assertTrue(sum1["no_auto_download_env"])
+            self.assertEqual(sum1["worker_status"], "ok")
+            self.assertEqual(sum1["backend_status"], "ok")
+            self.assertTrue(sum1["backend_sees_worker"])
+            self.assertIn("[Bootstrap] Reusing existing Python environment", out1)
+            self.assertNotIn("Installing Python backend dependencies", out1)
+
+            # Seed synthetic SQLite project row between runs (no real data)
+            store = AssetLoomStore(data_dir)
+            store.create_project(
+                project_id="win_smoke_synthetic_01",
+                name="Synthetic Rerun Check",
+                style_guide_id="sg_win_smoke",
+                cell_size=256,
+                fps=12,
+            )
+
+            # Run 2: must reuse existing DB & venv and retain the synthetic project row
+            out2, sum2 = _run_smoke("19776", "19786")
+            self.assertTrue(sum2["reused_existing_db"])
+            self.assertTrue(sum2["no_auto_download_env"])
+            self.assertEqual(sum2["worker_status"], "ok")
+            self.assertEqual(sum2["backend_status"], "ok")
+            self.assertTrue(sum2["backend_sees_worker"])
+            self.assertIn("[Bootstrap] Reusing existing Python environment", out2)
+            self.assertNotIn("Installing Python backend dependencies", out2)
+
+            reopened = AssetLoomStore(data_dir)
+            retained = reopened.get_project("win_smoke_synthetic_01")
+            self.assertEqual(retained["name"], "Synthetic Rerun Check")
+            self.assertEqual(retained["style_guide_id"], "sg_win_smoke")
+            self.assertEqual(retained["cell_size"], 256)
+            self.assertEqual(retained["fps"], 12)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows bounded child cleanup check")
+    def test_stop_process_tree_terminates_owned_child_with_bounded_wait(self) -> None:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell executable not found")
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "Set-StrictMode -Version Latest; "
+            "$errs = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPT_PATH}', [ref]$null, [ref]$errs); "
+            "if ($errs.Count -gt 0) { throw 'Parse error' }; "
+            "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Stop-ProcessTree' }, $true); "
+            "if ($null -eq $fn) { throw 'Stop-ProcessTree function not found' }; "
+            "Invoke-Expression $fn.Extent.Text; "
+            f"$child = Start-Process -FilePath '{sys.executable}' -ArgumentList @('-c','import time; time.sleep(30)') -PassThru -WindowStyle Hidden; "
+            "$sw = [System.Diagnostics.Stopwatch]::StartNew(); "
+            "Stop-ProcessTree -Proc $child -WaitMs 2000; "
+            "$sw.Stop(); "
+            "if (-not $child.HasExited) { throw 'Owned child did not exit' }; "
+            "if ($sw.Elapsed.TotalSeconds -gt 5) { throw ('Cleanup exceeded bound: ' + $sw.Elapsed.TotalSeconds) }; "
+            "Write-Output ('CLEANUP_OK_MS=' + [int]$sw.ElapsedMilliseconds)"
+        )
+        proc = subprocess.run([ps, "-NoProfile", "-Command", ps_script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("CLEANUP_OK_MS=", proc.stdout)
 
 
 if __name__ == "__main__":
