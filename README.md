@@ -13,7 +13,7 @@
 - **Phase 1–2 — FastAPI Backend, GPU Worker HTTP & Mask/Infill (`backend/`, `workers/gpu_worker.py`)**:
   - **SQLite (WAL mode)** + **Content-Addressed SHA-256 Blob Store** bất biến, tách bạch tuyệt đối `draft` và `approved`, tự phục hồi job gián đoạn khi restart server và không ghi đè gói xuất cũ.
   - **GPU Worker HTTP độc lập** (`workers/gpu_worker.py`) tích hợp `hardware_advisor`, tự giải phóng VRAM khi chuyển pipeline, hỗ trợ cả SDXL/SD1.5 lẫn FLUX.1-schnell và hook IP-Adapter cho `/generate/pose`. Khi thiếu `torch`/`diffusers`, trả **HTTP 503** báo lỗi thật (không giả lập ảnh).
-  - **Xử lý ảnh & Mask (`backend/image_ops.py`)**: hỗ trợ mask chữ nhật & cọ tự do (`mask_b64`), infill trước inpaint, **đổi màu bằng code (`/api/assets/{id}/recolor`)**, **tách nền Sprite RGBA + khử viền xanh (`/api/assets/{id}/cutout`)**, bảo toàn **100% từng pixel RGBA ngoài `mask + feather_px`**, và nhúng provenance JSON vào PNG `tEXt` chunk.
+  - **Xử lý ảnh & Mask (`backend/image_ops.py`)**: hỗ trợ mask chữ nhật & cọ tự do (`mask_b64`), infill trước inpaint, **đổi màu bằng code (`/api/assets/{id}/recolor`)**, **tách nền Sprite RGBA + khử viền xanh (`/api/assets/{id}/cutout`)**, bảo toàn **100% từng pixel RGBA ngoài `mask + feather_px`**, và nhúng provenance JSON vào PNG **`iTXt` chunk (UTF-8, schema replay v2)** kèm đọc tương thích ngược `tEXt` v1.
   - **Hàng đợi Job nền + SSE (`/api/events`)** kèm keep-alive heartbeat; tải trực tiếp gói xuất qua `/api/exports/{id}/png` và `/api/exports/{id}/manifest`.
 - **Phase 3 — Character Bible, CPU Auto-QA & Production Planner (`backend/qa_metrics.py`)**:
   - **Character Bible**: lưu `canonical_prompt`, bảng màu khóa hex, turnaround và liên kết `master_asset_id` đã duyệt; nạp nhanh prompt & bảng màu vào Studio.
@@ -35,8 +35,10 @@ AssetLoom/
 ├── backend/                  # FastAPI Phase 1-6 (SQLite WAL, SHA-256 blobs, image_ops, QA, Atlas/VFX/9-Slice)
 ├── frontend/                 # React + TypeScript + Vite + Tailwind + Konva Studio UI
 ├── prototype/                # Phase 0 offline mock CLI/Web Pilot & Hardware Advisor
+├── scripts/                  # Script khởi chạy loopback trên Windows (assetloom-win.ps1)
+├── assetloom.cmd             # Launcher 1 lệnh trên Windows gọi scripts/assetloom-win.ps1
 ├── workers/                  # GPU Worker HTTP (gpu_worker.py), SDXL pilot & SVHK bulk/Godot QA workers
-├── tests/                    # Bộ kiểm thử unittest & integration tests (29 tests)
+├── tests/                    # Bộ kiểm thử unit & integration tests (backend, provenance, prompt, CI/bootstrap)
 └── docs/                     # SPEC_V3.md, THIRD_PARTY.md và các báo cáo QA thực tế
 ```
 
@@ -46,13 +48,25 @@ AssetLoom/
 
 ### 1. Chạy Studio đầy đủ (Phase 1–6)
 
+**Windows (1 lệnh loopback, mặc định không tự tải model):**
+
+```powershell
+# Khởi chạy Worker + Backend + Frontend trên 127.0.0.1 (tái sử dụng .venv, node_modules và SQLite DB)
+.\assetloom.cmd
+
+# Chỉ chạy kiểm tra smoke & tắt sạch tiến trình con
+.\assetloom.cmd -SmokeOnly -TimeoutSec 60
+```
+
+**Chạy thủ công (macOS / Linux / Windows):**
+
 ```bash
 # Cài dependency backend vào môi trường ảo (một lần)
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\pip.exe install -r requirements.txt
 # macOS / Linux:      .venv/bin/pip install -r requirements.txt
 
-# Terminal 1: Khởi động GPU Worker (tự nhận cấu hình PC/Mac qua hardware_advisor)
+# Terminal 1: Khởi động GPU Worker (tự nhận cấu hình PC/Mac qua hardware_advisor; dùng --comfyui-url cho ComfyUI cục bộ)
 python workers/gpu_worker.py --host 127.0.0.1 --port 18770
 
 # Terminal 2: Khởi động Backend FastAPI (SQLite WAL + SHA-256 + SSE)
@@ -89,8 +103,8 @@ python -m unittest discover -s tests -v
 # Chạy benchmark Phase 0 D4 (3 phong cách thật) chống lại GPU Worker đang chạy
 python workers/benchmark_d4_pilot.py --worker-url http://127.0.0.1:18770
 
-# Build kiểm tra TypeScript & Vite Frontend
-cd frontend && npm run build
+# Kiểm thử hồi quy Frontend & build TypeScript + Vite
+cd frontend && node --experimental-strip-types tests/ui_state_regression.test.ts && npm run build
 ```
 
 ---
