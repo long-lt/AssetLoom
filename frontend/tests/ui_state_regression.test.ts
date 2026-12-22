@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  buildCreateProjectPayload,
   getProjectPreset,
   NEUTRAL_PROJECT_DEFAULTS,
   SU_VIET_SAMPLE_PRESET,
@@ -61,4 +62,30 @@ test("default new-project preset is neutral and Su Viet sample is explicit opt-i
   assert.deepEqual(sample, SU_VIET_SAMPLE_PRESET);
   assert.equal(sample.projectId, "svhk_pilot");
   assert.equal(sample.characterId, "VN-029");
+});
+
+test("buildCreateProjectPayload trims IDs/names and falls back to neutral style", () => {
+  const payload = buildCreateProjectPayload({
+    projectId: "  demo_01  ",
+    projectName: "  Demo Game  ",
+    style: "   ",
+    engine: "Godot 4",
+    cellSize: 256,
+    fps: 12,
+    rosterSize: 8,
+    gpuBudget: 4,
+    reviewBudget: 2,
+  });
+  assert.deepEqual(payload, {
+    project_id: "demo_01",
+    name: "Demo Game",
+    style_guide_id: "cel_shading",
+    style_keywords: "cel_shading",
+    target_engine: "Godot 4",
+    cell_size: 256,
+    fps: 12,
+    expected_roster_size: 8,
+    gpu_hour_budget: 4,
+    review_hour_budget: 2,
+  });
 });

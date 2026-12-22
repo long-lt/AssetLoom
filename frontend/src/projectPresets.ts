@@ -57,3 +57,44 @@ export const SU_VIET_SAMPLE_PRESET: ProjectFormPreset = {
 export function getProjectPreset(id: ProjectPresetId): ProjectFormPreset {
   return id === "su_viet" ? SU_VIET_SAMPLE_PRESET : NEUTRAL_PROJECT_DEFAULTS;
 }
+
+export interface CreateProjectDraft {
+  projectId: string;
+  projectName: string;
+  style: string;
+  engine: string;
+  cellSize: number;
+  fps: number;
+  rosterSize: number;
+  gpuBudget: number;
+  reviewBudget: number;
+}
+
+export type CreateProjectPayload = {
+  project_id: string;
+  name: string;
+  style_guide_id: string;
+  style_keywords: string;
+  target_engine: string;
+  cell_size: number;
+  fps: number;
+  expected_roster_size: number;
+  gpu_hour_budget: number;
+  review_hour_budget: number;
+};
+
+export function buildCreateProjectPayload(draft: CreateProjectDraft): CreateProjectPayload {
+  const style = draft.style.trim() || NEUTRAL_PROJECT_DEFAULTS.style;
+  return {
+    project_id: draft.projectId.trim(),
+    name: draft.projectName.trim(),
+    style_guide_id: style,
+    style_keywords: style,
+    target_engine: draft.engine,
+    cell_size: draft.cellSize,
+    fps: draft.fps,
+    expected_roster_size: draft.rosterSize,
+    gpu_hour_budget: draft.gpuBudget,
+    review_hour_budget: draft.reviewBudget,
+  };
+}

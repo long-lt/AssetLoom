@@ -3,8 +3,13 @@ import { api, HardwareReport, HealthInfo, ModelRec } from "./api";
 import { HardwareAdvisorPanel } from "./components/HardwareAdvisorPanel";
 import { MaskCanvas, MaskSelection } from "./components/MaskCanvas";
 import { PhaseToolsPanel } from "./components/PhaseToolsPanel";
+import { ProjectCreateForm } from "./components/ProjectCreateForm";
 import { VersionCompare } from "./components/VersionCompare";
-import { getProjectPreset, NEUTRAL_PROJECT_DEFAULTS } from "./projectPresets";
+import {
+  buildCreateProjectPayload,
+  getProjectPreset,
+  NEUTRAL_PROJECT_DEFAULTS,
+} from "./projectPresets";
 import { useStudioStore } from "./store";
 
 const DEFAULT_ACTIONS = ["idle", "attack", "skill", "hit", "victory", "death"];
@@ -138,18 +143,19 @@ export default function App() {
   async function handleCreateProject(e: FormEvent) {
     e.preventDefault();
     try {
-      const created = await api.createProject({
-        project_id: newProjId.trim(),
-        name: newProjName.trim(),
-        style_guide_id: hwStyle,
-        style_keywords: hwStyle,
-        target_engine: newEngine,
-        cell_size: newCellSize,
-        fps: newFps,
-        expected_roster_size: newRosterSize,
-        gpu_hour_budget: newGpuBudget,
-        review_hour_budget: newReviewBudget,
-      });
+      const created = await api.createProject(
+        buildCreateProjectPayload({
+          projectId: newProjId,
+          projectName: newProjName,
+          style: hwStyle,
+          engine: newEngine,
+          cellSize: newCellSize,
+          fps: newFps,
+          rosterSize: newRosterSize,
+          gpuBudget: newGpuBudget,
+          reviewBudget: newReviewBudget,
+        }),
+      );
       setProjects([...projects, created]);
       setActiveProjectId(created.project_id);
       setNotice({ kind: "info", text: `Đã tạo dự án ${created.project_id}.` });
@@ -407,118 +413,40 @@ export default function App() {
               </div>
             </div>
 
-            <form onSubmit={handleCreateProject} className="flex flex-wrap items-end gap-2 text-xs">
-              <div>
-                <label className="block text-slate-400">Mã dự án</label>
-                <input
-                  value={newProjId}
-                  onChange={(e) => setNewProjId(e.target.value)}
-                  className="mt-1 w-32 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400">Tên dự án</label>
-                <input
-                  value={newProjName}
-                  onChange={(e) => setNewProjName(e.target.value)}
-                  className="mt-1 w-40 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400">Engine</label>
-                <select
-                  value={newEngine}
-                  onChange={(e) => setNewEngine(e.target.value)}
-                  className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                >
-                  <option value="Godot 4">Godot 4</option>
-                  <option value="Unity">Unity</option>
-                  <option value="cocos2d-x">cocos2d-x</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-slate-400">Ô (px)</label>
-                <input
-                  type="number"
-                  min={64}
-                  max={1024}
-                  value={newCellSize}
-                  onChange={(e) => setNewCellSize(Number(e.target.value))}
-                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400">FPS</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={newFps}
-                  onChange={(e) => setNewFps(Number(e.target.value))}
-                  className="mt-1 w-14 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400">Số NV</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={10000}
-                  value={newRosterSize}
-                  onChange={(e) => setNewRosterSize(Number(e.target.value))}
-                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400">Trần GPU(h)</label>
-                <input
-                  type="number"
-                  min={0}
-                  step={1}
-                  value={newGpuBudget}
-                  onChange={(e) => setNewGpuBudget(Number(e.target.value))}
-                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400">Duyệt(h)</label>
-                <input
-                  type="number"
-                  min={0}
-                  step={1}
-                  value={newReviewBudget}
-                  onChange={(e) => setNewReviewBudget(Number(e.target.value))}
-                  className="mt-1 w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const preset = getProjectPreset("su_viet");
-                  setNewProjId(preset.projectId);
-                  setNewProjName(preset.projectName);
-                  setHwStyle(preset.style);
-                  setNewEngine(preset.engine);
-                  setNewCellSize(preset.cellSize);
-                  setNewFps(preset.fps);
-                  setNewRosterSize(preset.rosterSize);
-                  setNewGpuBudget(preset.gpuBudget);
-                  setNewReviewBudget(preset.reviewBudget);
-                  setPrompt(preset.prompt);
-                  setActiveCharacterId(preset.characterId);
-                  setNotice({ kind: "info", text: "Đã nạp mẫu Sử Việt (chưa tự tạo dự án)." });
-                }}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-700"
-              >
-                Nạp mẫu Sử Việt
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500"
-              >
-                + Tạo dự án
-              </button>
-            </form>
+            <ProjectCreateForm
+              projectId={newProjId}
+              projectName={newProjName}
+              engine={newEngine}
+              cellSize={newCellSize}
+              fps={newFps}
+              rosterSize={newRosterSize}
+              gpuBudget={newGpuBudget}
+              reviewBudget={newReviewBudget}
+              onProjectIdChange={setNewProjId}
+              onProjectNameChange={setNewProjName}
+              onEngineChange={setNewEngine}
+              onCellSizeChange={setNewCellSize}
+              onFpsChange={setNewFps}
+              onRosterSizeChange={setNewRosterSize}
+              onGpuBudgetChange={setNewGpuBudget}
+              onReviewBudgetChange={setNewReviewBudget}
+              onLoadSuVietSample={() => {
+                const preset = getProjectPreset("su_viet");
+                setNewProjId(preset.projectId);
+                setNewProjName(preset.projectName);
+                setHwStyle(preset.style);
+                setNewEngine(preset.engine);
+                setNewCellSize(preset.cellSize);
+                setNewFps(preset.fps);
+                setNewRosterSize(preset.rosterSize);
+                setNewGpuBudget(preset.gpuBudget);
+                setNewReviewBudget(preset.reviewBudget);
+                setPrompt(preset.prompt);
+                setActiveCharacterId(preset.characterId);
+                setNotice({ kind: "info", text: "Đã nạp mẫu Sử Việt (chưa tự tạo dự án)." });
+              }}
+              onSubmit={handleCreateProject}
+            />
           </div>
         </section>
 
