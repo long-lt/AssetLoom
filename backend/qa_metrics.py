@@ -244,10 +244,57 @@ def evaluate_asset_qa(
     if palette_dist is not None and palette_dist > 85.0:
         issues.append(f"Độ lệch bảng màu cao ({palette_dist} > 85.0) so với bảng màu khóa.")
 
-    passed = len(issues) == 0 and fg_pixels > 0
+    advisory_notes: List[str] = []
+    if silhouette_iou is not None:
+        if silhouette_iou < 0.55:
+            advisory_notes.append(
+                f"Large silhouette change (silhouette_iou={silhouette_iou}); "
+                "advisory only — inspect pose and character identity at target resolution."
+            )
+        elif silhouette_iou >= 0.85:
+            advisory_notes.append(
+                f"High silhouette overlap (silhouette_iou={silhouette_iou}); "
+                "silhouette match alone does not confirm character identity."
+            )
+    if ref_mean_rgb_diff is not None and ref_mean_rgb_diff > 45.0:
+        advisory_notes.append(
+            f"Notable foreground color shift (reference_rgb_diff={ref_mean_rgb_diff}); "
+            "verify outfit/accessory identity manually."
+        )
+    if embedding_similarity is not None and embedding_similarity < 0.85:
+        advisory_notes.append(
+            f"Lower CPU appearance similarity (embedding_similarity={embedding_similarity}); "
+            "requires human visual identity check."
+        )
+
+    technical_passed = len(issues) == 0 and fg_pixels > 0
     return {
         "schema": "assetloom-qa-v1",
-        "passed": passed,
+        "passed": technical_passed,
+        "technical_passed": technical_passed,
+        "technical_issues": list(issues),
+        "identity_approved": False,
+        "requires_human_identity_review": True,
+        "identity_signoff": {
+            "status": "pending_human_review",
+            "approved": False,
+            "approved_by": None,
+            "required_reviewer": "human",
+            "reason": (
+                "CPU technical QA never grants character identity approval; "
+                "final visual signoff at target resolution requires human review."
+            ),
+        },
+        "identity_diagnostics": {
+            "advisory_only": True,
+            "silhouette_is_hard_pass": False,
+            "silhouette_iou": silhouette_iou,
+            "embedding_similarity": embedding_similarity,
+            "embedding_method": embedding_method,
+            "reference_rgb_diff": ref_mean_rgb_diff,
+            "palette_distance": palette_dist,
+            "advisory_notes": advisory_notes,
+        },
         "width": w,
         "height": h,
         "foreground_pixels": fg_pixels,
