@@ -323,17 +323,18 @@ def create_app(
         if req.job_type == "pose":
             if not req.master_asset_id or not req.action:
                 raise ValueError("pose job requires approved master_asset_id and action")
-            _, effective_cid = store.require_approved_character_master(
+            master, effective_cid = store.require_approved_character_master(
                 req.master_asset_id,
                 project_id=project_id,
                 character_id=req_cid,
                 field_name="master_asset_id",
             )
             if req.reference_frame_id:
-                _, effective_cid = store.require_project_character_asset(
+                store.require_project_character_asset(
                     req.reference_frame_id,
                     project_id=project_id,
                     character_id=effective_cid,
+                    anchor_master=master,
                     field_name="reference_frame_id",
                 )
             return effective_cid
@@ -442,10 +443,11 @@ def create_app(
                 master_png = store.read_blob_verified(master["file_hash"])
                 ref_frame_b64: Optional[str] = None
                 if req.reference_frame_id:
-                    ref_asset, effective_cid = store.require_project_character_asset(
+                    ref_asset, _ = store.require_project_character_asset(
                         req.reference_frame_id,
                         project_id=project["project_id"],
                         character_id=effective_cid,
+                        anchor_master=master,
                         field_name="reference_frame_id",
                     )
                     ref_png = store.read_blob_verified(ref_asset["file_hash"])
@@ -794,6 +796,7 @@ def create_app(
                     req.reference_asset_id,
                     project_id=asset["project_id"],
                     character_id=asset.get("character_id"),
+                    anchor_master=asset,
                     field_name="reference_asset_id",
                 )
                 ref_bytes = store.read_blob_verified(ref_asset["file_hash"])
@@ -972,12 +975,13 @@ def create_app(
                 for clip_name, aid_list in body.clip_asset_ids.items():
                     frames_data: List[bytes] = []
                     for aid in aid_list:
-                        fa, effective_cid = store.require_project_character_asset(
+                        fa, _ = store.require_project_character_asset(
                             aid,
                             project_id=project_id,
                             character_id=effective_cid,
                             require_approved=True,
-                            allowed_kinds={"character_master", "pose"},
+                            allowed_kinds={"character_master", "pose", "edit"},
+                            anchor_master=asset,
                             field_name=f"clip '{clip_name}' asset",
                         )
                         frames_data.append(store.read_blob_verified(fa["file_hash"]))
@@ -1237,7 +1241,7 @@ def create_app(
             model_id=replay_model if replay_model not in {"external", "local_png"} else None,
             steps=int(replay_steps) if replay_steps is not None else None,
             source_asset_id=asset.get("parent_version_id") if job_type == "inpaint" else None,
-            master_asset_id=asset.get("parent_version_id") if job_type == "pose" else None,
+            master_asset_id=store.resolve_pose_master_asset_id(asset) if job_type == "pose" else None,
             reference_frame_id=asset.get("reference_frame_id") if job_type == "pose" else None,
             action=asset.get("action") if job_type == "pose" else None,
             strength=req.strength,

@@ -174,11 +174,28 @@ class TestLineageEnforcement(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"Job {job_id} did not finish within {timeout}s")
 
-    def _force_asset_status_kind(self, asset_id: str, *, status: str, kind: str) -> None:
+    def _force_asset_status_kind(
+        self,
+        asset_id: str,
+        *,
+        status: str,
+        kind: str,
+        character_id: Optional[str] = "KEEP",
+        master_sha256: Optional[str] = "KEEP",
+    ) -> None:
+        updates = ["status = ?", "kind = ?"]
+        params: List[Any] = [status, kind]
+        if character_id != "KEEP":
+            updates.append("character_id = ?")
+            params.append(character_id)
+        if master_sha256 != "KEEP":
+            updates.append("master_sha256 = ?")
+            params.append(master_sha256)
+        params.append(asset_id)
         with self.store._connect() as conn:
             conn.execute(
-                "UPDATE asset_versions SET status = ?, kind = ? WHERE asset_id = ?",
-                (status, kind, asset_id),
+                f"UPDATE asset_versions SET {', '.join(updates)} WHERE asset_id = ?",
+                tuple(params),
             )
 
     # --- 1. Pose ---
@@ -259,21 +276,46 @@ class TestLineageEnforcement(unittest.TestCase):
                 self.assertEqual(r.status_code, 400, f"{label}: {r.status_code} {r.text}")
         self.assertEqual(self.worker.count(), 0)
 
-    def test_pose_legacy_missing_lineage_allowed(self) -> None:
+    def test_pose_legacy_missing_lineage_acceptance_and_rejection(self) -> None:
         legacy_draft = self._import_asset("proj_a", kind="concept", character_id=None)
         legacy_master = self._approve(legacy_draft["asset_id"])
         self.assertIsNone(legacy_master["character_id"])
-        legacy_ref = self._import_asset("proj_a", kind="pose", character_id=None, action="idle")
+        unrelated_legacy_ref = self._import_asset("proj_a", kind="pose", character_id=None, action="idle")
 
         c1_draft = self._import_asset("proj_a", kind="concept", character_id="VN-029")
         c1_master = self._approve(c1_draft["asset_id"])
+        c1_ref = self._import_asset("proj_a", kind="pose", character_id="VN-029", action="idle")
 
-        cases = [
-            ("legacy master with explicit char", legacy_master["asset_id"], None, "VN-029", "VN-029"),
-            ("c1 master with legacy ref", c1_master["asset_id"], legacy_ref["asset_id"], None, "VN-029"),
-            ("all legacy None", legacy_master["asset_id"], legacy_ref["asset_id"], None, None),
+        # Legacy null-character ref with verified lineage back to c1_master (via parent_version_id)
+        verified_legacy_ref = self._import_asset(
+            "proj_a",
+            kind="pose",
+            character_id=None,
+            action="idle",
+            parent_version_id=c1_master["asset_id"],
+        )
+        self._force_asset_status_kind(verified_legacy_ref["asset_id"], status="draft", kind="pose", character_id=None)
+
+        # Legacy null-character master bound in Character Bible for VN-029
+        bible_legacy_master = self._approve(self._import_asset("proj_a", kind="concept", character_id=None)["asset_id"])
+        cb = self.client.post(
+            "/api/projects/proj_a/characters",
+            json={
+                "character_id": "VN-029",
+                "name": "Hero One",
+                "canonical_prompt": "hero armor",
+                "master_asset_id": bible_legacy_master["asset_id"],
+            },
+        )
+        self.assertEqual(cb.status_code, 201, cb.text)
+
+        # Valid explicit project-level legacy & verified-lineage legacy cases
+        ok_cases = [
+            ("all project-level legacy None", legacy_master["asset_id"], unrelated_legacy_ref["asset_id"], None, None),
+            ("bible-bound legacy master with char", bible_legacy_master["asset_id"], None, "VN-029", "VN-029"),
+            ("c1 master with verified legacy ref", c1_master["asset_id"], verified_legacy_ref["asset_id"], None, "VN-029"),
         ]
-        for label, mid, rid, cid, expected_cid in cases:
+        for label, mid, rid, cid, expected_cid in ok_cases:
             with self.subTest(label=label):
                 payload: Dict[str, Any] = {
                     "job_type": "pose",
@@ -286,10 +328,71 @@ class TestLineageEnforcement(unittest.TestCase):
                 if cid is not None:
                     payload["character_id"] = cid
                 r = self.client.post("/api/projects/proj_a/jobs", json=payload)
-                self.assertEqual(r.status_code, 202, r.text)
+                self.assertEqual(r.status_code, 202, f"{label}: {r.text}")
                 done = self._wait_job(r.json()["job_id"])
                 self.assertEqual(done["status"], "succeeded", done.get("error_message"))
                 self.assertEqual(done["character_id"], expected_cid)
+
+        # Rejections: null character_id must NOT establish ownership for a named character,
+        # and named-character ref must NOT attach to an unscoped project-level legacy master.
+        self.worker.clear()
+        bad_cases = [
+            ("unrelated legacy master with named char", legacy_master["asset_id"], None, "VN-029"),
+            ("c1 master with unrelated legacy ref", c1_master["asset_id"], unrelated_legacy_ref["asset_id"], None),
+            ("project-level legacy master with named ref", legacy_master["asset_id"], c1_ref["asset_id"], None),
+        ]
+        for label, mid, rid, cid in bad_cases:
+            with self.subTest(label=label):
+                payload = {
+                    "job_type": "pose",
+                    "master_asset_id": mid,
+                    "action": "idle",
+                    "prompt": "standing hero",
+                }
+                if rid is not None:
+                    payload["reference_frame_id"] = rid
+                if cid is not None:
+                    payload["character_id"] = cid
+                r = self.client.post("/api/projects/proj_a/jobs", json=payload)
+                self.assertEqual(r.status_code, 400, f"{label}: {r.status_code} {r.text}")
+        self.assertEqual(self.worker.count(), 0)
+
+    def test_historical_pose_replay_keeps_original_approved_master(self) -> None:
+        master_v1 = self._approve(self._import_asset("proj_a", kind="concept", character_id="VN-029")["asset_id"])
+        self.assertEqual(master_v1["master_rev"], 1)
+
+        # Generate a draft pose from master_v1, then approve it (approved_pose.parent_version_id -> draft_pose)
+        r_pose = self.client.post(
+            "/api/projects/proj_a/jobs",
+            json={
+                "job_type": "pose",
+                "character_id": "VN-029",
+                "master_asset_id": master_v1["asset_id"],
+                "action": "attack",
+                "prompt": "general swinging sword",
+            },
+        )
+        self.assertEqual(r_pose.status_code, 202, r_pose.text)
+        pose_job = self._wait_job(r_pose.json()["job_id"])
+        self.assertEqual(pose_job["status"], "succeeded", pose_job.get("error_message"))
+        draft_pose_id = pose_job["result_asset_id"]
+        approved_pose = self._approve(draft_pose_id)
+        self.assertEqual(approved_pose["kind"], "pose")
+        self.assertEqual(approved_pose["parent_version_id"], draft_pose_id)
+
+        # Approve a newer master_v2 (master_rev=2) for the same character
+        master_v2 = self._approve(self._import_asset("proj_a", kind="concept", character_id="VN-029")["asset_id"])
+        self.assertEqual(master_v2["master_rev"], 2)
+
+        # Replay approved_pose: must resolve back to master_v1 (NOT draft_pose and NOT master_v2)
+        r_replay = self.client.post(f"/api/assets/{approved_pose['asset_id']}/replay")
+        self.assertEqual(r_replay.status_code, 202, r_replay.text)
+        replay_job = self._wait_job(r_replay.json()["job_id"])
+        self.assertEqual(replay_job["status"], "succeeded", replay_job.get("error_message"))
+        self.assertEqual(replay_job["payload"]["master_asset_id"], master_v1["asset_id"])
+        replayed = self.store.get_asset(replay_job["result_asset_id"])
+        self.assertEqual(replayed["parent_version_id"], master_v1["asset_id"])
+        self.assertEqual(replayed["master_rev"], 1)
 
     def test_replay_pose_validates_and_propagates_reference_frame(self) -> None:
         master_c1 = self._approve(self._import_asset("proj_a", kind="concept", character_id="VN-029")["asset_id"])
@@ -348,9 +451,9 @@ class TestLineageEnforcement(unittest.TestCase):
         self.assertEqual(r_ok.status_code, 202, r_ok.text)
         self.assertEqual(self._wait_job(r_ok.json()["job_id"])["status"], "succeeded")
 
-        # Legacy missing lineage on source or request
+        # Explicit project-level legacy & asset-inferred lineage
         for label, sid, cid, expected_cid in [
-            ("legacy src with char", src_legacy["asset_id"], "VN-029", "VN-029"),
+            ("all project-level legacy None", src_legacy["asset_id"], None, None),
             ("c1 src with no char", src_c1["asset_id"], None, "VN-029"),
         ]:
             with self.subTest(label=label):
@@ -369,7 +472,11 @@ class TestLineageEnforcement(unittest.TestCase):
                 self.assertEqual(done["character_id"], expected_cid)
 
         self.worker.clear()
-        for label, sid in [("cross-project", src_b["asset_id"]), ("cross-character", src_c2["asset_id"])]:
+        for label, sid in [
+            ("cross-project", src_b["asset_id"]),
+            ("cross-character", src_c2["asset_id"]),
+            ("unrelated null-char source with named char", src_legacy["asset_id"]),
+        ]:
             with self.subTest(label=label):
                 r = self.client.post(
                     "/api/projects/proj_a/jobs",
@@ -402,36 +509,44 @@ class TestLineageEnforcement(unittest.TestCase):
             ).status_code,
             200,
         )
-        # Valid legacy missing lineage on either asset or reference
+        # Explicit project-level legacy (None vs None) is allowed
         self.assertEqual(
             self.client.post(
-                f"/api/assets/{a_c1['asset_id']}/qa",
+                f"/api/assets/{a_legacy['asset_id']}/qa",
                 json={"reference_asset_id": ref_legacy["asset_id"]},
             ).status_code,
             200,
         )
+        # Verified-lineage legacy reference (derived from a_c1) is allowed
+        ref_verified = self._import_asset(
+            "proj_a",
+            kind="concept",
+            character_id=None,
+            parent_version_id=a_c1["asset_id"],
+        )
+        self._force_asset_status_kind(ref_verified["asset_id"], status="draft", kind="concept", character_id=None)
         self.assertEqual(
             self.client.post(
-                f"/api/assets/{a_legacy['asset_id']}/qa",
-                json={"reference_asset_id": ref_c1["asset_id"]},
+                f"/api/assets/{a_c1['asset_id']}/qa",
+                json={"reference_asset_id": ref_verified["asset_id"]},
             ).status_code,
             200,
         )
-        # Reject cross-project and cross-character
-        self.assertEqual(
-            self.client.post(
-                f"/api/assets/{a_c1['asset_id']}/qa",
-                json={"reference_asset_id": ref_b["asset_id"]},
-            ).status_code,
-            400,
-        )
-        self.assertEqual(
-            self.client.post(
-                f"/api/assets/{a_c1['asset_id']}/qa",
-                json={"reference_asset_id": ref_c2["asset_id"]},
-            ).status_code,
-            400,
-        )
+        # Reject cross-project, cross-character, unrelated null-char ref, and named ref on unscoped legacy asset
+        for label, aid, rid in [
+            ("cross-project", a_c1["asset_id"], ref_b["asset_id"]),
+            ("cross-character", a_c1["asset_id"], ref_c2["asset_id"]),
+            ("named asset with unrelated null-char ref", a_c1["asset_id"], ref_legacy["asset_id"]),
+            ("unscoped legacy asset with named ref", a_legacy["asset_id"], ref_c1["asset_id"]),
+        ]:
+            with self.subTest(label=label):
+                self.assertEqual(
+                    self.client.post(
+                        f"/api/assets/{aid}/qa",
+                        json={"reference_asset_id": rid},
+                    ).status_code,
+                    400,
+                )
 
     # --- 4. Character Bible ---
 
@@ -450,7 +565,13 @@ class TestLineageEnforcement(unittest.TestCase):
         turn_b = self._import_asset("proj_b", kind="concept", character_id="VN-029")
 
         legacy_master = self._approve(self._import_asset("proj_a", kind="concept", character_id=None)["asset_id"])
-        legacy_turn = self._import_asset("proj_a", kind="concept", character_id=None)
+        unrelated_legacy_turn = self._import_asset("proj_a", kind="concept", character_id=None)
+        verified_legacy_turn = self._import_asset(
+            "proj_a",
+            kind="concept",
+            character_id=None,
+            parent_version_id=legacy_master["asset_id"],
+        )
 
         # Valid approved character_master + same-character turnarounds
         r_ok = self.client.post(
@@ -465,7 +586,7 @@ class TestLineageEnforcement(unittest.TestCase):
         )
         self.assertEqual(r_ok.status_code, 201, r_ok.text)
 
-        # Valid legacy missing lineage on master and turnaround
+        # Legacy master adoption + turnaround with verified lineage to that master is allowed
         r_leg = self.client.post(
             "/api/projects/proj_a/characters",
             json={
@@ -473,7 +594,7 @@ class TestLineageEnforcement(unittest.TestCase):
                 "name": "Legacy Hero",
                 "canonical_prompt": "legacy armor",
                 "master_asset_id": legacy_master["asset_id"],
-                "turnaround_asset_ids": [legacy_turn["asset_id"]],
+                "turnaround_asset_ids": [verified_legacy_turn["asset_id"]],
             },
         )
         self.assertEqual(r_leg.status_code, 201, r_leg.text)
@@ -485,6 +606,7 @@ class TestLineageEnforcement(unittest.TestCase):
             ("cross-character master", {"master_asset_id": master_c2["asset_id"]}),
             ("cross-project turnaround", {"turnaround_asset_ids": [turn_b["asset_id"]]}),
             ("cross-character turnaround", {"turnaround_asset_ids": [turn_c2["asset_id"]]}),
+            ("unrelated null-char turnaround", {"turnaround_asset_ids": [unrelated_legacy_turn["asset_id"]]}),
         ]
         for label, extra in bad_cases:
             with self.subTest(label=label):
@@ -516,15 +638,40 @@ class TestLineageEnforcement(unittest.TestCase):
         )
 
         legacy_master = self._approve(self._import_asset("proj_a", kind="concept", character_id=None)["asset_id"])
-        legacy_pose = self._approve(
+        unrelated_legacy_pose = self._approve(
             self._import_asset("proj_a", kind="pose", character_id=None, action="idle")["asset_id"]
         )
+        # Legacy null-character approved pose with verified lineage to master_c1 (via master_sha256)
+        verified_legacy_pose = self._approve(
+            self._import_asset(
+                "proj_a",
+                kind="pose",
+                character_id=None,
+                action="hit",
+                parent_version_id=master_c1["asset_id"],
+            )["asset_id"]
+        )
+        self._force_asset_status_kind(
+            verified_legacy_pose["asset_id"],
+            status="approved",
+            kind="pose",
+            character_id=None,
+            master_sha256=master_c1["master_sha256"],
+        )
+        # Legacy approved edit clip frame with verified lineage to master_c1
+        legacy_approved_edit = self._import_asset(
+            "proj_a",
+            kind="edit",
+            character_id="VN-029",
+            parent_version_id=master_c1["asset_id"],
+        )
+        self._force_asset_status_kind(legacy_approved_edit["asset_id"], status="approved", kind="edit")
 
         # Simulate legacy DB row with status='approved' and wrong kind='concept'
         wrong_kind_clip = self._import_asset("proj_a", kind="concept", character_id="VN-029")
         self._force_asset_status_kind(wrong_kind_clip["asset_id"], status="approved", kind="concept")
 
-        # Valid approved character_master + approved pose and master clips
+        # Valid approved character_master + approved pose, master, and legacy approved edit clips
         r_ok = self.client.post(
             "/api/projects/proj_a/atlas",
             json={
@@ -532,27 +679,32 @@ class TestLineageEnforcement(unittest.TestCase):
                 "character_id": "VN-029",
                 "character_name": "Hero One",
                 "cell_size": 256,
-                "clip_asset_ids": {"idle": [master_c1["asset_id"]], "attack": [pose_approved_c1["asset_id"]]},
+                "clip_asset_ids": {
+                    "idle": [master_c1["asset_id"]],
+                    "attack": [pose_approved_c1["asset_id"]],
+                    "hit": [legacy_approved_edit["asset_id"]],
+                },
             },
         )
         self.assertEqual(r_ok.status_code, 201, r_ok.text)
 
-        # Valid legacy missing lineage on base master and/or clip frame
+        # Explicit project-level legacy (all None) is allowed
         r_leg1 = self.client.post(
             "/api/projects/proj_a/atlas",
             json={
                 "asset_id": legacy_master["asset_id"],
                 "cell_size": 256,
-                "clip_asset_ids": {"idle": [legacy_master["asset_id"], legacy_pose["asset_id"]]},
+                "clip_asset_ids": {"idle": [legacy_master["asset_id"], unrelated_legacy_pose["asset_id"]]},
             },
         )
         self.assertEqual(r_leg1.status_code, 201, r_leg1.text)
+        # Verified-lineage legacy null-character pose clip against c1 master is allowed
         r_leg2 = self.client.post(
             "/api/projects/proj_a/atlas",
             json={
                 "asset_id": master_c1["asset_id"],
                 "cell_size": 256,
-                "clip_asset_ids": {"idle": [legacy_pose["asset_id"]]},
+                "clip_asset_ids": {"idle": [verified_legacy_pose["asset_id"]]},
             },
         )
         self.assertEqual(r_leg2.status_code, 201, r_leg2.text)
@@ -562,6 +714,24 @@ class TestLineageEnforcement(unittest.TestCase):
             ("approved pose wrong kind base asset", {"asset_id": pose_approved_c1["asset_id"]}),
             ("cross-project base asset", {"asset_id": master_b["asset_id"]}),
             ("cross-character base asset", {"asset_id": master_c2["asset_id"], "character_id": "VN-029"}),
+            (
+                "unrelated null-char base asset with named body.character_id",
+                {"asset_id": legacy_master["asset_id"], "character_id": "VN-029"},
+            ),
+            (
+                "named base asset with unrelated null-char clip frame",
+                {
+                    "asset_id": master_c1["asset_id"],
+                    "clip_asset_ids": {"idle": [unrelated_legacy_pose["asset_id"]]},
+                },
+            ),
+            (
+                "project-level legacy base asset with named clip frame",
+                {
+                    "asset_id": legacy_master["asset_id"],
+                    "clip_asset_ids": {"idle": [pose_approved_c1["asset_id"]]},
+                },
+            ),
             (
                 "draft clip frame",
                 {"asset_id": master_c1["asset_id"], "clip_asset_ids": {"attack": [pose_draft_c1["asset_id"]]}},

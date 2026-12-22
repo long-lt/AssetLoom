@@ -904,6 +904,181 @@ class AssetLoomStore:
         d["turnaround_asset_ids"] = json.loads(d.pop("turnaround_ids_json"))
         return d
 
+    def _resolve_character_bible_master(
+        self,
+        project_id: str,
+        character_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            bible = self.get_character_bible(project_id, character_id)
+        except KeyError:
+            return None
+        mid = bible.get("master_asset_id")
+        if not mid:
+            return None
+        try:
+            master = self.get_asset(mid)
+        except KeyError:
+            return None
+        if master["project_id"] != project_id:
+            return None
+        return master
+
+    def has_verified_character_lineage(
+        self,
+        asset: Dict[str, Any],
+        *,
+        project_id: str,
+        character_id: str,
+        anchor_master: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Return True iff ``asset`` has verified ownership/lineage for ``character_id``.
+
+        A null ``character_id`` alone NEVER establishes ownership for a named
+        character. Legacy null-character assets are accepted only when SQLite
+        proves lineage to ``character_id`` (via ancestor chain, matching
+        ``anchor_master`` / ``master_sha256``, or the Character Bible's bound
+        ``master_asset_id``). Conflicting ancestors fail closed.
+        """
+        if asset["project_id"] != project_id:
+            return False
+        target_cid = normalize_optional_id(character_id, "character_id")
+        if target_cid is None:
+            return False
+        asset_cid = normalize_optional_id(asset.get("character_id"), "character_id")
+        if asset_cid is not None:
+            return asset_cid == target_cid
+
+        valid_anchor = (
+            anchor_master
+            if (anchor_master is not None and anchor_master.get("project_id") == project_id)
+            else None
+        )
+        bible_master = self._resolve_character_bible_master(project_id, target_cid)
+
+        anchor_ids = set()
+        anchor_sha256s = set()
+        for ref in (valid_anchor, bible_master):
+            if ref is None:
+                continue
+            ref_cid = normalize_optional_id(ref.get("character_id"), "character_id")
+            if ref_cid is not None and ref_cid != target_cid:
+                continue
+            anchor_ids.add(ref["asset_id"])
+            if ref.get("master_sha256"):
+                anchor_sha256s.add(ref["master_sha256"])
+
+        if asset["asset_id"] in anchor_ids:
+            return True
+
+        # Walk parent_version_id chain (cycle-safe, max 64 hops, same project only).
+        # Conflicting named ancestors fail closed immediately.
+        matched_anchor = False
+        seen = {asset["asset_id"]}
+        cur_parent_id = asset.get("parent_version_id")
+        for _ in range(64):
+            if not cur_parent_id or cur_parent_id in seen:
+                break
+            seen.add(cur_parent_id)
+            try:
+                parent = self.get_asset(cur_parent_id)
+            except KeyError:
+                break
+            if parent["project_id"] != project_id:
+                return False
+            p_cid = normalize_optional_id(parent.get("character_id"), "character_id")
+            if p_cid is not None:
+                return p_cid == target_cid
+            if parent["asset_id"] in anchor_ids:
+                matched_anchor = True
+                break
+            cur_parent_id = parent.get("parent_version_id")
+
+        if matched_anchor:
+            return True
+        if (
+            asset["kind"] != "character_master"
+            and asset.get("master_sha256")
+            and asset["master_sha256"] in anchor_sha256s
+        ):
+            return True
+        return False
+
+    def resolve_pose_master_asset_id(self, pose_asset: Dict[str, Any]) -> Optional[str]:
+        """Resolve a pose asset back to its original approved ``character_master`` ID.
+
+        Handles approved poses whose ``parent_version_id`` points to their draft
+        pose, without substituting a newer ``master_rev``.
+        """
+        direct_parent = pose_asset.get("parent_version_id")
+        if not direct_parent:
+            return None
+        project_id = pose_asset["project_id"]
+        seen = {pose_asset["asset_id"]}
+        cur_parent_id: Optional[str] = direct_parent
+        for _ in range(64):
+            if not cur_parent_id or cur_parent_id in seen:
+                break
+            seen.add(cur_parent_id)
+            try:
+                parent = self.get_asset(cur_parent_id)
+            except KeyError:
+                return direct_parent
+            if parent["project_id"] != project_id:
+                return direct_parent
+            if parent["status"] == "approved" and parent["kind"] == "character_master":
+                return parent["asset_id"]
+            if parent["kind"] == "pose" and parent.get("parent_version_id"):
+                cur_parent_id = parent["parent_version_id"]
+                continue
+            break
+        return direct_parent
+
+    def _validate_character_lineage(
+        self,
+        *,
+        asset: Dict[str, Any],
+        project_id: str,
+        character_id: Optional[str],
+        field_name: str,
+        anchor_master: Optional[Dict[str, Any]] = None,
+        allow_unscoped_adoption: bool = False,
+    ) -> Optional[str]:
+        req_cid = normalize_optional_id(character_id, "character_id")
+        asset_cid = normalize_optional_id(asset.get("character_id"), "character_id")
+        if req_cid is None and asset_cid is None:
+            return None
+        if req_cid is None and asset_cid is not None:
+            if (
+                anchor_master is not None
+                and normalize_optional_id(anchor_master.get("character_id"), "character_id") is None
+            ):
+                raise ValueError(
+                    f"{field_name} {asset['asset_id']!r} belongs to character {asset_cid!r}, "
+                    "cannot attach to an unscoped project-level legacy asset"
+                )
+            return asset_cid
+        if req_cid is not None and asset_cid is not None:
+            if asset_cid != req_cid:
+                raise ValueError(
+                    f"{field_name} {asset['asset_id']!r} belongs to character {asset_cid!r}, not {req_cid!r}"
+                )
+            return req_cid
+        # req_cid is not None and asset_cid is None
+        if allow_unscoped_adoption:
+            return req_cid
+        if self.has_verified_character_lineage(
+            asset,
+            project_id=project_id,
+            character_id=req_cid,  # type: ignore[arg-type]
+            anchor_master=anchor_master,
+        ):
+            return req_cid
+        raise ValueError(
+            f"{field_name} {asset['asset_id']!r} has no character_id and no verified lineage "
+            f"for character {req_cid!r}"
+        )
+
     def require_approved_character_master(
         self,
         asset_id: str,
@@ -911,8 +1086,10 @@ class AssetLoomStore:
         project_id: str,
         character_id: Optional[str] = None,
         field_name: str = "master_asset_id",
+        anchor_master: Optional[Dict[str, Any]] = None,
+        allow_unscoped_adoption: bool = False,
     ) -> Tuple[Dict[str, Any], Optional[str]]:
-        """Validate that ``asset_id`` is an approved ``character_master`` with compatible lineage."""
+        """Validate that ``asset_id`` is an approved ``character_master`` with verified lineage."""
         asset = self.get_asset(asset_id)
         if asset["project_id"] != project_id:
             raise ValueError(f"{field_name} {asset_id!r} does not belong to project {project_id!r}")
@@ -922,10 +1099,13 @@ class AssetLoomStore:
             raise ValueError(
                 f"{field_name} {asset_id!r} must have kind 'character_master', got {asset['kind']!r}"
             )
-        effective_cid = assert_same_character_lineage(
-            character_id,
-            asset,
+        effective_cid = self._validate_character_lineage(
+            asset=asset,
+            project_id=project_id,
+            character_id=character_id,
             field_name=field_name,
+            anchor_master=anchor_master,
+            allow_unscoped_adoption=allow_unscoped_adoption,
         )
         return asset, effective_cid
 
@@ -938,8 +1118,10 @@ class AssetLoomStore:
         require_approved: bool = False,
         allowed_kinds: Optional[set[str]] = None,
         field_name: str = "asset_id",
+        anchor_master: Optional[Dict[str, Any]] = None,
+        allow_unscoped_adoption: bool = False,
     ) -> Tuple[Dict[str, Any], Optional[str]]:
-        """Validate that ``asset_id`` belongs to ``project_id`` with compatible character lineage."""
+        """Validate that ``asset_id`` belongs to ``project_id`` with verified character lineage."""
         asset = self.get_asset(asset_id)
         if asset["project_id"] != project_id:
             raise ValueError(f"{field_name} {asset_id!r} does not belong to project {project_id!r}")
@@ -950,10 +1132,13 @@ class AssetLoomStore:
             raise ValueError(
                 f"{field_name} {asset_id!r} must have kind in ({allowed_label}), got {asset['kind']!r}"
             )
-        effective_cid = assert_same_character_lineage(
-            character_id,
-            asset,
+        effective_cid = self._validate_character_lineage(
+            asset=asset,
+            project_id=project_id,
+            character_id=character_id,
             field_name=field_name,
+            anchor_master=anchor_master,
+            allow_unscoped_adoption=allow_unscoped_adoption,
         )
         return asset, effective_cid
 
@@ -973,19 +1158,24 @@ class AssetLoomStore:
             raise ValueError(f"Invalid character_id: {character_id!r}")
         self.get_project(project_id)
         normalized_palette = normalize_hex_palette(locked_palette)
+        anchor_master: Optional[Dict[str, Any]] = None
         if master_asset_id:
-            self.require_approved_character_master(
+            anchor_master, _ = self.require_approved_character_master(
                 master_asset_id,
                 project_id=project_id,
                 character_id=character_id,
                 field_name="master_asset_id",
+                allow_unscoped_adoption=True,
             )
+        else:
+            anchor_master = self._resolve_character_bible_master(project_id, character_id)
         if turnaround_asset_ids:
             for tid in turnaround_asset_ids:
                 self.require_project_character_asset(
                     tid,
                     project_id=project_id,
                     character_id=character_id,
+                    anchor_master=anchor_master,
                     field_name="turnaround_asset_id",
                 )
         now = utc_now()
