@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -53,6 +54,27 @@ def normalize_optional_id(raw_id: Optional[str], field_name: str = "character_id
     if not SAFE_ID_RE.match(val):
         raise ValueError(f"Invalid {field_name}: {raw_id!r}")
     return val
+
+
+def assert_same_character_lineage(
+    expected_character_id: Optional[str],
+    asset: Dict[str, Any],
+    *,
+    field_name: str = "asset",
+) -> Optional[str]:
+    """Validate that ``asset`` does not conflict with ``expected_character_id``.
+
+    Explicitly preserves valid legacy records where either side has
+    ``character_id is None``. Raises ``ValueError`` when both sides specify
+    different character IDs. Returns the resolved ``character_id`` (if any).
+    """
+    expected_cid = normalize_optional_id(expected_character_id, "character_id")
+    asset_cid = normalize_optional_id(asset.get("character_id"), "character_id")
+    if expected_cid is not None and asset_cid is not None and asset_cid != expected_cid:
+        raise ValueError(
+            f"{field_name} {asset['asset_id']!r} belongs to character {asset_cid!r}, not {expected_cid!r}"
+        )
+    return expected_cid or asset_cid
 
 
 def normalize_hex_palette(palette: Optional[List[str]]) -> List[str]:
@@ -131,9 +153,33 @@ class AssetLoomStore:
         conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _immediate_transaction(self):
+        """Acquire a SQLite write lock before reading (safe across store instances)."""
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=10000;")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
 
@@ -246,6 +292,19 @@ class AssetLoomStore:
             job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs);").fetchall()}
             if "character_id" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN character_id TEXT;")
+            try:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_versions_approved_per_parent
+                    ON asset_versions(parent_version_id)
+                    WHERE status = 'approved' AND parent_version_id IS NOT NULL
+                    """
+                )
+            except sqlite3.IntegrityError:
+                # Legacy database already contains historical duplicate approvals for a
+                # parent_version_id; keep historical rows intact and rely on
+                # BEGIN IMMEDIATE idempotency checks in approve_asset().
+                pass
 
     def _blob_path(self, file_hash: str) -> Path:
         return self.blobs_dir / file_hash[:2] / f"{file_hash}.png"
@@ -463,87 +522,139 @@ class AssetLoomStore:
         asset_id: str,
         character_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create an immutable approved AssetVersion referencing the verified blob.
+        """Atomically and idempotently approve an AssetVersion.
 
-        Scales cleanly to multi-character projects by scoping `master_rev` per
-        `(project_id, character_id)` whenever `character_id` is assigned.
+        Safe across concurrent threads, processes, and independent
+        ``AssetLoomStore`` instances pointing at the same SQLite database.
+        Re-approving the same draft returns the exact same approved ``asset_id``
+        with a single ``master_rev`` increment. Distinct drafts with identical
+        pixel bytes (``file_hash``) remain separate approved versions.
         """
-        src = self.get_asset(asset_id)
         norm_cid = normalize_optional_id(character_id, "character_id")
-        src_cid = src.get("character_id")
-        if norm_cid and src_cid and norm_cid != src_cid:
+        initial_src = self.get_asset(asset_id)
+        initial_src_cid = normalize_optional_id(initial_src.get("character_id"), "character_id")
+        if norm_cid and initial_src_cid and norm_cid != initial_src_cid:
             raise ValueError(
-                f"Asset {asset_id} belongs to character {src_cid!r}, cannot approve as {norm_cid!r}"
+                f"Asset {asset_id} belongs to character {initial_src_cid!r}, cannot approve as {norm_cid!r}"
             )
-        resolved_cid = norm_cid or src_cid
-        if src["status"] == "approved" and src.get("character_id") == resolved_cid:
-            return src
-        # Verify blob integrity before locking as approved
-        self.read_blob_verified(src["file_hash"])
+        # Verify blob integrity before acquiring the SQLite write lock
+        self.read_blob_verified(initial_src["file_hash"])
+
         new_id = f"ast_{uuid.uuid4().hex[:12]}"
         now = utc_now()
-        with self._lock, self._connect() as conn:
-            master_rev = src["master_rev"]
-            master_sha256 = src["master_sha256"]
-            new_kind = src["kind"]
-            if src["kind"] in {"concept", "character_master", "edit"}:
-                new_kind = "character_master"
-                if resolved_cid is not None:
-                    row = conn.execute(
-                        """
-                        SELECT COALESCE(MAX(master_rev), 0) AS max_rev
-                        FROM asset_versions
-                        WHERE project_id = ? AND character_id = ? AND status = 'approved' AND kind = 'character_master'
-                        """,
-                        (src["project_id"], resolved_cid),
+        max_attempts = 6
+        for attempt in range(max_attempts):
+            try:
+                with self._lock, self._immediate_transaction() as conn:
+                    src_row = conn.execute(
+                        "SELECT * FROM asset_versions WHERE asset_id = ?",
+                        (asset_id,),
                     ).fetchone()
-                else:
-                    row = conn.execute(
+                    if src_row is None:
+                        raise KeyError(f"Unknown asset_id: {asset_id}")
+                    src = self._row_to_asset(src_row)
+                    src_cid = normalize_optional_id(src.get("character_id"), "character_id")
+                    if norm_cid and src_cid and norm_cid != src_cid:
+                        raise ValueError(
+                            f"Asset {asset_id} belongs to character {src_cid!r}, cannot approve as {norm_cid!r}"
+                        )
+                    resolved_cid = norm_cid or src_cid
+                    if src["status"] == "approved" and src_cid == resolved_cid:
+                        return src
+
+                    existing_row = conn.execute(
                         """
-                        SELECT COALESCE(MAX(master_rev), 0) AS max_rev
-                        FROM asset_versions
-                        WHERE project_id = ? AND character_id IS NULL AND status = 'approved' AND kind = 'character_master'
+                        SELECT * FROM asset_versions
+                        WHERE status = 'approved' AND parent_version_id = ?
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
                         """,
-                        (src["project_id"],),
+                        (src["asset_id"],),
                     ).fetchone()
-                master_rev = int(row["max_rev"]) + 1
-                master_sha256 = src["file_hash"]
-            conn.execute(
-                """
-                INSERT INTO asset_versions (
-                    asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
-                    seed, provider, model, master_rev, master_sha256,
-                    parent_version_id, reference_frame_id, action, mask_box_json,
-                    feather_px, generation_params_json, width, height, file_hash, created_at
-                ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    new_id,
-                    src["project_id"],
-                    resolved_cid,
-                    new_kind,
-                    src["prompt_raw"],
-                    src["prompt_sent"],
-                    src["seed"],
-                    src["provider"],
-                    src["model"],
-                    master_rev,
-                    master_sha256,
-                    src["asset_id"],
-                    src["reference_frame_id"],
-                    src["action"],
-                    json.dumps(src["mask_box"]) if src["mask_box"] is not None else None,
-                    src["feather_px"],
-                    json.dumps(src.get("generation_params") or {}, ensure_ascii=False)
-                    if src.get("generation_params")
-                    else None,
-                    src["width"],
-                    src["height"],
-                    src["file_hash"],
-                    now,
-                ),
-            )
-        return self.get_asset(new_id)
+                    if existing_row is not None:
+                        existing = self._row_to_asset(existing_row)
+                        existing_cid = normalize_optional_id(
+                            existing.get("character_id"), "character_id"
+                        )
+                        if norm_cid is not None and existing_cid != norm_cid:
+                            raise ValueError(
+                                f"Asset {asset_id} was already approved for character "
+                                f"{existing_cid!r}, cannot approve as {norm_cid!r}"
+                            )
+                        return existing
+
+                    master_rev = src["master_rev"]
+                    master_sha256 = src["master_sha256"]
+                    new_kind = src["kind"]
+                    if src["kind"] in {"concept", "character_master", "edit"}:
+                        new_kind = "character_master"
+                        if resolved_cid is not None:
+                            row = conn.execute(
+                                """
+                                SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                                FROM asset_versions
+                                WHERE project_id = ? AND character_id = ? AND status = 'approved' AND kind = 'character_master'
+                                """,
+                                (src["project_id"], resolved_cid),
+                            ).fetchone()
+                        else:
+                            row = conn.execute(
+                                """
+                                SELECT COALESCE(MAX(master_rev), 0) AS max_rev
+                                FROM asset_versions
+                                WHERE project_id = ? AND character_id IS NULL AND status = 'approved' AND kind = 'character_master'
+                                """,
+                                (src["project_id"],),
+                            ).fetchone()
+                        master_rev = int(row["max_rev"]) + 1
+                        master_sha256 = src["file_hash"]
+                    conn.execute(
+                        """
+                        INSERT INTO asset_versions (
+                            asset_id, project_id, character_id, kind, status, prompt_raw, prompt_sent,
+                            seed, provider, model, master_rev, master_sha256,
+                            parent_version_id, reference_frame_id, action, mask_box_json,
+                            feather_px, generation_params_json, width, height, file_hash, created_at
+                        ) VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_id,
+                            src["project_id"],
+                            resolved_cid,
+                            new_kind,
+                            src["prompt_raw"],
+                            src["prompt_sent"],
+                            src["seed"],
+                            src["provider"],
+                            src["model"],
+                            master_rev,
+                            master_sha256,
+                            src["asset_id"],
+                            src["reference_frame_id"],
+                            src["action"],
+                            json.dumps(src["mask_box"]) if src["mask_box"] is not None else None,
+                            src["feather_px"],
+                            json.dumps(src.get("generation_params") or {}, ensure_ascii=False)
+                            if src.get("generation_params")
+                            else None,
+                            src["width"],
+                            src["height"],
+                            src["file_hash"],
+                            now,
+                        ),
+                    )
+                    inserted_row = conn.execute(
+                        "SELECT * FROM asset_versions WHERE asset_id = ?",
+                        (new_id,),
+                    ).fetchone()
+                    return self._row_to_asset(inserted_row)
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < max_attempts - 1:
+                    time.sleep(0.02 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError(f"Failed to approve asset {asset_id} after {max_attempts} attempts")
 
     def delete_draft_asset(self, asset_id: str) -> Dict[str, Any]:
         """Delete a draft AssetVersion while strictly protecting approved assets and lineage."""
@@ -883,6 +994,244 @@ class AssetLoomStore:
         d["turnaround_asset_ids"] = json.loads(d.pop("turnaround_ids_json"))
         return d
 
+    def _resolve_character_bible_master(
+        self,
+        project_id: str,
+        character_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            bible = self.get_character_bible(project_id, character_id)
+        except KeyError:
+            return None
+        mid = bible.get("master_asset_id")
+        if not mid:
+            return None
+        try:
+            master = self.get_asset(mid)
+        except KeyError:
+            return None
+        if master["project_id"] != project_id:
+            return None
+        return master
+
+    def has_verified_character_lineage(
+        self,
+        asset: Dict[str, Any],
+        *,
+        project_id: str,
+        character_id: str,
+        anchor_master: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Return True iff ``asset`` has verified ownership/lineage for ``character_id``.
+
+        A null ``character_id`` alone NEVER establishes ownership for a named
+        character. Legacy null-character assets are accepted only when SQLite
+        proves lineage to ``character_id`` (via ancestor chain, matching
+        ``anchor_master`` / ``master_sha256``, or the Character Bible's bound
+        ``master_asset_id``). Conflicting ancestors fail closed.
+        """
+        if asset["project_id"] != project_id:
+            return False
+        target_cid = normalize_optional_id(character_id, "character_id")
+        if target_cid is None:
+            return False
+        asset_cid = normalize_optional_id(asset.get("character_id"), "character_id")
+        if asset_cid is not None:
+            return asset_cid == target_cid
+
+        valid_anchor = (
+            anchor_master
+            if (anchor_master is not None and anchor_master.get("project_id") == project_id)
+            else None
+        )
+        bible_master = self._resolve_character_bible_master(project_id, target_cid)
+
+        anchor_ids = set()
+        anchor_sha256s = set()
+        for ref in (valid_anchor, bible_master):
+            if ref is None:
+                continue
+            ref_cid = normalize_optional_id(ref.get("character_id"), "character_id")
+            if ref_cid is not None and ref_cid != target_cid:
+                continue
+            anchor_ids.add(ref["asset_id"])
+            if ref.get("master_sha256"):
+                anchor_sha256s.add(ref["master_sha256"])
+
+        if asset["asset_id"] in anchor_ids:
+            return True
+
+        # Walk parent_version_id chain (cycle-safe, max 64 hops, same project only).
+        # Conflicting named ancestors fail closed immediately.
+        matched_anchor = False
+        seen = {asset["asset_id"]}
+        cur_parent_id = asset.get("parent_version_id")
+        for _ in range(64):
+            if not cur_parent_id or cur_parent_id in seen:
+                break
+            seen.add(cur_parent_id)
+            try:
+                parent = self.get_asset(cur_parent_id)
+            except KeyError:
+                break
+            if parent["project_id"] != project_id:
+                return False
+            p_cid = normalize_optional_id(parent.get("character_id"), "character_id")
+            if p_cid is not None:
+                return p_cid == target_cid
+            if parent["asset_id"] in anchor_ids:
+                matched_anchor = True
+                break
+            cur_parent_id = parent.get("parent_version_id")
+
+        if matched_anchor:
+            return True
+        if (
+            asset["kind"] != "character_master"
+            and asset.get("master_sha256")
+            and asset["master_sha256"] in anchor_sha256s
+        ):
+            return True
+        return False
+
+    def resolve_pose_master_asset_id(self, pose_asset: Dict[str, Any]) -> Optional[str]:
+        """Resolve a pose asset back to its original approved ``character_master`` ID.
+
+        Handles approved poses whose ``parent_version_id`` points to their draft
+        pose, without substituting a newer ``master_rev``.
+        """
+        direct_parent = pose_asset.get("parent_version_id")
+        if not direct_parent:
+            return None
+        project_id = pose_asset["project_id"]
+        seen = {pose_asset["asset_id"]}
+        cur_parent_id: Optional[str] = direct_parent
+        for _ in range(64):
+            if not cur_parent_id or cur_parent_id in seen:
+                break
+            seen.add(cur_parent_id)
+            try:
+                parent = self.get_asset(cur_parent_id)
+            except KeyError:
+                return direct_parent
+            if parent["project_id"] != project_id:
+                return direct_parent
+            if parent["status"] == "approved" and parent["kind"] == "character_master":
+                return parent["asset_id"]
+            if parent["kind"] == "pose" and parent.get("parent_version_id"):
+                cur_parent_id = parent["parent_version_id"]
+                continue
+            break
+        return direct_parent
+
+    def _validate_character_lineage(
+        self,
+        *,
+        asset: Dict[str, Any],
+        project_id: str,
+        character_id: Optional[str],
+        field_name: str,
+        anchor_master: Optional[Dict[str, Any]] = None,
+        allow_unscoped_adoption: bool = False,
+    ) -> Optional[str]:
+        req_cid = normalize_optional_id(character_id, "character_id")
+        asset_cid = normalize_optional_id(asset.get("character_id"), "character_id")
+        if req_cid is None and asset_cid is None:
+            return None
+        if req_cid is None and asset_cid is not None:
+            if (
+                anchor_master is not None
+                and normalize_optional_id(anchor_master.get("character_id"), "character_id") is None
+            ):
+                raise ValueError(
+                    f"{field_name} {asset['asset_id']!r} belongs to character {asset_cid!r}, "
+                    "cannot attach to an unscoped project-level legacy asset"
+                )
+            return asset_cid
+        if req_cid is not None and asset_cid is not None:
+            if asset_cid != req_cid:
+                raise ValueError(
+                    f"{field_name} {asset['asset_id']!r} belongs to character {asset_cid!r}, not {req_cid!r}"
+                )
+            return req_cid
+        # req_cid is not None and asset_cid is None
+        if allow_unscoped_adoption:
+            return req_cid
+        if self.has_verified_character_lineage(
+            asset,
+            project_id=project_id,
+            character_id=req_cid,  # type: ignore[arg-type]
+            anchor_master=anchor_master,
+        ):
+            return req_cid
+        raise ValueError(
+            f"{field_name} {asset['asset_id']!r} has no character_id and no verified lineage "
+            f"for character {req_cid!r}"
+        )
+
+    def require_approved_character_master(
+        self,
+        asset_id: str,
+        *,
+        project_id: str,
+        character_id: Optional[str] = None,
+        field_name: str = "master_asset_id",
+        anchor_master: Optional[Dict[str, Any]] = None,
+        allow_unscoped_adoption: bool = False,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Validate that ``asset_id`` is an approved ``character_master`` with verified lineage."""
+        asset = self.get_asset(asset_id)
+        if asset["project_id"] != project_id:
+            raise ValueError(f"{field_name} {asset_id!r} does not belong to project {project_id!r}")
+        if asset["status"] != "approved":
+            raise ValueError(f"{field_name} {asset_id!r} must be an approved character_master")
+        if asset["kind"] != "character_master":
+            raise ValueError(
+                f"{field_name} {asset_id!r} must have kind 'character_master', got {asset['kind']!r}"
+            )
+        effective_cid = self._validate_character_lineage(
+            asset=asset,
+            project_id=project_id,
+            character_id=character_id,
+            field_name=field_name,
+            anchor_master=anchor_master,
+            allow_unscoped_adoption=allow_unscoped_adoption,
+        )
+        return asset, effective_cid
+
+    def require_project_character_asset(
+        self,
+        asset_id: str,
+        *,
+        project_id: str,
+        character_id: Optional[str] = None,
+        require_approved: bool = False,
+        allowed_kinds: Optional[set[str]] = None,
+        field_name: str = "asset_id",
+        anchor_master: Optional[Dict[str, Any]] = None,
+        allow_unscoped_adoption: bool = False,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Validate that ``asset_id`` belongs to ``project_id`` with verified character lineage."""
+        asset = self.get_asset(asset_id)
+        if asset["project_id"] != project_id:
+            raise ValueError(f"{field_name} {asset_id!r} does not belong to project {project_id!r}")
+        if require_approved and asset["status"] != "approved":
+            raise ValueError(f"{field_name} {asset_id!r} must be an approved asset")
+        if allowed_kinds is not None and asset["kind"] not in allowed_kinds:
+            allowed_label = ", ".join(sorted(allowed_kinds))
+            raise ValueError(
+                f"{field_name} {asset_id!r} must have kind in ({allowed_label}), got {asset['kind']!r}"
+            )
+        effective_cid = self._validate_character_lineage(
+            asset=asset,
+            project_id=project_id,
+            character_id=character_id,
+            field_name=field_name,
+            anchor_master=anchor_master,
+            allow_unscoped_adoption=allow_unscoped_adoption,
+        )
+        return asset, effective_cid
+
     def upsert_character_bible(
         self,
         *,
@@ -899,19 +1248,26 @@ class AssetLoomStore:
             raise ValueError(f"Invalid character_id: {character_id!r}")
         self.get_project(project_id)
         normalized_palette = normalize_hex_palette(locked_palette)
+        anchor_master: Optional[Dict[str, Any]] = None
         if master_asset_id:
-            master = self.get_asset(master_asset_id)
-            if master["project_id"] != project_id or master["status"] != "approved":
-                raise ValueError("master_asset_id must be an approved asset in the same project")
-            if master.get("character_id") and master["character_id"] != character_id:
-                raise ValueError(
-                    f"master_asset_id {master_asset_id!r} belongs to character {master['character_id']!r}, not {character_id!r}"
-                )
+            anchor_master, _ = self.require_approved_character_master(
+                master_asset_id,
+                project_id=project_id,
+                character_id=character_id,
+                field_name="master_asset_id",
+                allow_unscoped_adoption=True,
+            )
+        else:
+            anchor_master = self._resolve_character_bible_master(project_id, character_id)
         if turnaround_asset_ids:
             for tid in turnaround_asset_ids:
-                t_asset = self.get_asset(tid)
-                if t_asset["project_id"] != project_id:
-                    raise ValueError(f"turnaround asset {tid!r} does not belong to project {project_id!r}")
+                self.require_project_character_asset(
+                    tid,
+                    project_id=project_id,
+                    character_id=character_id,
+                    anchor_master=anchor_master,
+                    field_name="turnaround_asset_id",
+                )
         now = utc_now()
         with self._lock, self._connect() as conn:
             conn.execute(
