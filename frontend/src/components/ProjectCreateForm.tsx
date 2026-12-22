@@ -1,8 +1,10 @@
 import { FormEvent } from "react";
+import { PROJECT_STYLE_OPTIONS } from "../projectPresets";
 
 interface Props {
   projectId: string;
   projectName: string;
+  style: string;
   engine: string;
   cellSize: number;
   fps: number;
@@ -11,6 +13,7 @@ interface Props {
   reviewBudget: number;
   onProjectIdChange: (value: string) => void;
   onProjectNameChange: (value: string) => void;
+  onStyleChange: (value: string) => void;
   onEngineChange: (value: string) => void;
   onCellSizeChange: (value: number) => void;
   onFpsChange: (value: number) => void;
@@ -24,6 +27,7 @@ interface Props {
 export function ProjectCreateForm({
   projectId,
   projectName,
+  style,
   engine,
   cellSize,
   fps,
@@ -32,6 +36,7 @@ export function ProjectCreateForm({
   reviewBudget,
   onProjectIdChange,
   onProjectNameChange,
+  onStyleChange,
   onEngineChange,
   onCellSizeChange,
   onFpsChange,
@@ -58,6 +63,20 @@ export function ProjectCreateForm({
           onChange={(e) => onProjectNameChange(e.target.value)}
           className="mt-1 w-40 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
         />
+      </div>
+      <div>
+        <label className="block text-slate-400">Phong cách</label>
+        <select
+          value={style}
+          onChange={(e) => onStyleChange(e.target.value)}
+          className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+        >
+          {PROJECT_STYLE_OPTIONS.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
       </div>
       <div>
         <label className="block text-slate-400">Engine</label>

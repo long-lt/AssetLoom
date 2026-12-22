@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
 import {
+  applyAdvisorStyle,
+  applyProjectPreset,
+  applyProjectStyle,
   buildCreateProjectPayload,
+  createInitialStyleState,
   getProjectPreset,
   NEUTRAL_PROJECT_DEFAULTS,
   SU_VIET_SAMPLE_PRESET,
@@ -88,4 +94,46 @@ test("buildCreateProjectPayload trims IDs/names and falls back to neutral style"
     gpu_hour_budget: 4,
     review_hour_budget: 2,
   });
+});
+
+test("changing hardware advisor style cannot alter saved project style for neutral or Su Viet presets", () => {
+  // Neutral preset stays cel_shading regardless of advisor style changes
+  let state = createInitialStyleState();
+  state = applyAdvisorStyle(state, "pixel_art");
+  state = applyAdvisorStyle(state, "painterly");
+  const neutralPayload = buildCreateProjectPayload(state.createDraft);
+  assert.equal(neutralPayload.style_guide_id, "cel_shading");
+  assert.equal(neutralPayload.style_keywords, "cel_shading");
+  assert.equal(state.advisorStyle, "painterly");
+
+  // Loading Su Viet preset sets project style to painterly without mutating advisorStyle
+  state = applyAdvisorStyle(state, "chibi");
+  state = applyProjectPreset(state, "su_viet");
+  assert.equal(state.advisorStyle, "chibi");
+  // Changing advisor style again cannot alter Su Viet saved style
+  state = applyAdvisorStyle(state, "cel_shading");
+  const svPayload = buildCreateProjectPayload(state.createDraft);
+  assert.equal(svPayload.project_id, "svhk_pilot");
+  assert.equal(svPayload.style_guide_id, "painterly");
+  assert.equal(svPayload.style_keywords, "painterly");
+  assert.equal(state.advisorStyle, "cel_shading");
+
+  // Changing project style updates saved style without altering advisorStyle
+  state = applyProjectStyle(state, "pixel_art");
+  assert.equal(buildCreateProjectPayload(state.createDraft).style_guide_id, "pixel_art");
+  assert.equal(state.advisorStyle, "cel_shading");
+});
+
+test("App.tsx keeps newProjectStyle decoupled from hwStyle", () => {
+  const appPath = path.resolve(import.meta.dirname, "../src/App.tsx");
+  const src = fs.readFileSync(appPath, "utf8");
+  const payloadMatch = src.match(/buildCreateProjectPayload\(\{[\s\S]*?\}\)/);
+  assert.ok(payloadMatch, "buildCreateProjectPayload call not found in App.tsx");
+  assert.equal(payloadMatch[0].includes("style: newProjectStyle"), true);
+  assert.equal(payloadMatch[0].includes("style: hwStyle"), false);
+
+  const presetMatch = src.match(/onLoadSuVietSample=\{\(\) => \{[\s\S]*?\}\}/);
+  assert.ok(presetMatch, "onLoadSuVietSample handler not found in App.tsx");
+  assert.equal(presetMatch[0].includes("setNewProjectStyle(preset.style)"), true);
+  assert.equal(presetMatch[0].includes("setHwStyle("), false);
 });

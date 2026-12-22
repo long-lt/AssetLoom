@@ -24,6 +24,7 @@ export default function App() {
 
   const [newProjId, setNewProjId] = useState(NEUTRAL_PROJECT_DEFAULTS.projectId);
   const [newProjName, setNewProjName] = useState(NEUTRAL_PROJECT_DEFAULTS.projectName);
+  const [newProjectStyle, setNewProjectStyle] = useState<string>(NEUTRAL_PROJECT_DEFAULTS.style);
   const [newEngine, setNewEngine] = useState<string>(NEUTRAL_PROJECT_DEFAULTS.engine);
   const [newCellSize, setNewCellSize] = useState(NEUTRAL_PROJECT_DEFAULTS.cellSize);
   const [newFps, setNewFps] = useState(NEUTRAL_PROJECT_DEFAULTS.fps);
@@ -147,7 +148,7 @@ export default function App() {
         buildCreateProjectPayload({
           projectId: newProjId,
           projectName: newProjName,
-          style: hwStyle,
+          style: newProjectStyle,
           engine: newEngine,
           cellSize: newCellSize,
           fps: newFps,
@@ -416,6 +417,7 @@ export default function App() {
             <ProjectCreateForm
               projectId={newProjId}
               projectName={newProjName}
+              style={newProjectStyle}
               engine={newEngine}
               cellSize={newCellSize}
               fps={newFps}
@@ -424,6 +426,7 @@ export default function App() {
               reviewBudget={newReviewBudget}
               onProjectIdChange={setNewProjId}
               onProjectNameChange={setNewProjName}
+              onStyleChange={setNewProjectStyle}
               onEngineChange={setNewEngine}
               onCellSizeChange={setNewCellSize}
               onFpsChange={setNewFps}
@@ -434,7 +437,7 @@ export default function App() {
                 const preset = getProjectPreset("su_viet");
                 setNewProjId(preset.projectId);
                 setNewProjName(preset.projectName);
-                setHwStyle(preset.style);
+                setNewProjectStyle(preset.style);
                 setNewEngine(preset.engine);
                 setNewCellSize(preset.cellSize);
                 setNewFps(preset.fps);

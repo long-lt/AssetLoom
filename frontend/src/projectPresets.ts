@@ -54,6 +54,16 @@ export const SU_VIET_SAMPLE_PRESET: ProjectFormPreset = {
   vfxSkill: "Nam Quốc Sơn Hà",
 };
 
+export const PROJECT_STYLE_OPTIONS: ReadonlyArray<{
+  id: ProjectFormPreset["style"];
+  label: string;
+}> = [
+  { id: "cel_shading", label: "Cel-Shading" },
+  { id: "painterly", label: "Painterly" },
+  { id: "chibi", label: "Chibi" },
+  { id: "pixel_art", label: "Pixel Art" },
+];
+
 export function getProjectPreset(id: ProjectPresetId): ProjectFormPreset {
   return id === "su_viet" ? SU_VIET_SAMPLE_PRESET : NEUTRAL_PROJECT_DEFAULTS;
 }
@@ -68,6 +78,66 @@ export interface CreateProjectDraft {
   rosterSize: number;
   gpuBudget: number;
   reviewBudget: number;
+}
+
+export interface IndependentStyleState {
+  advisorStyle: string;
+  createDraft: CreateProjectDraft;
+}
+
+export function createProjectDraftFromPreset(id: ProjectPresetId): CreateProjectDraft {
+  const preset = getProjectPreset(id);
+  return {
+    projectId: preset.projectId,
+    projectName: preset.projectName,
+    style: preset.style,
+    engine: preset.engine,
+    cellSize: preset.cellSize,
+    fps: preset.fps,
+    rosterSize: preset.rosterSize,
+    gpuBudget: preset.gpuBudget,
+    reviewBudget: preset.reviewBudget,
+  };
+}
+
+export function createInitialStyleState(): IndependentStyleState {
+  return {
+    advisorStyle: NEUTRAL_PROJECT_DEFAULTS.style,
+    createDraft: createProjectDraftFromPreset("neutral"),
+  };
+}
+
+export function applyAdvisorStyle(
+  state: IndependentStyleState,
+  advisorStyle: string,
+): IndependentStyleState {
+  return {
+    ...state,
+    advisorStyle,
+  };
+}
+
+export function applyProjectStyle(
+  state: IndependentStyleState,
+  projectStyle: string,
+): IndependentStyleState {
+  return {
+    ...state,
+    createDraft: {
+      ...state.createDraft,
+      style: projectStyle,
+    },
+  };
+}
+
+export function applyProjectPreset(
+  state: IndependentStyleState,
+  presetId: ProjectPresetId,
+): IndependentStyleState {
+  return {
+    ...state,
+    createDraft: createProjectDraftFromPreset(presetId),
+  };
 }
 
 export type CreateProjectPayload = {
