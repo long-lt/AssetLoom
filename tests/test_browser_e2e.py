@@ -40,19 +40,41 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER_PATH = REPO_ROOT / "frontend" / "tests" / "browser_e2e_runner.mjs"
 
 
-def _find_browser() -> str | None:
+def _require_browser_e2e() -> bool:
+    return os.environ.get("ASSETLOOM_REQUIRE_BROWSER_E2E", "").strip() == "1"
+
+
+def _find_browser_candidates() -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        if not raw:
+            return
+        p = Path(raw)
+        if not p.is_file():
+            return
+        norm = str(p.resolve()).lower()
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(str(p))
+
+    env_bin = os.environ.get("ASSETLOOM_BROWSER_BIN", "").strip()
+    if env_bin:
+        _add(env_bin)
+        if env_bin and not candidates:
+            raise AssertionError(f"ASSETLOOM_BROWSER_BIN does not exist: {env_bin}")
+        return candidates
+
     for candidate in (
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ):
-        if Path(candidate).is_file():
-            return candidate
-    for name in ("msedge", "google-chrome", "chromium", "chrome"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+        _add(candidate)
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
+        _add(shutil.which(name))
+    return candidates
 
 
 def _make_hero_png(color=(45, 95, 160, 255), size=128) -> bytes:
@@ -75,7 +97,10 @@ def _build_frontend_dist(target_dir: Path) -> Path:
         if main_nm.is_dir():
             node_modules_src = main_nm
     if not node_modules_src.is_dir():
-        raise unittest.SkipTest("frontend/node_modules not available for isolated browser E2E build")
+        msg = "frontend/node_modules not available for isolated browser E2E build"
+        if _require_browser_e2e():
+            raise AssertionError(msg)
+        raise unittest.SkipTest(msg)
 
     if os.name == "nt":
         subprocess.run(
@@ -192,15 +217,21 @@ class _UvicornThread:
 class TestBrowserE2E(unittest.TestCase):
     _dist_tmp: tempfile.TemporaryDirectory[str] | None = None
     _dist_dir: Path | None = None
-    _browser_path: str | None = None
+    _browser_candidates: list[str] = []
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._browser_path = _find_browser()
-        if not cls._browser_path:
-            raise unittest.SkipTest("No headless Chrome/Edge browser installed")
+        cls._browser_candidates = _find_browser_candidates()
+        if not cls._browser_candidates:
+            msg = "No headless Chrome/Edge browser installed"
+            if _require_browser_e2e():
+                raise AssertionError(msg)
+            raise unittest.SkipTest(msg)
         if not shutil.which("node"):
-            raise unittest.SkipTest("Node.js not available for CDP runner")
+            msg = "Node.js not available for CDP runner"
+            if _require_browser_e2e():
+                raise AssertionError(msg)
+            raise unittest.SkipTest(msg)
         cls._dist_tmp = tempfile.TemporaryDirectory(prefix="assetloom-e2e-fe-")
         cls._dist_dir = _build_frontend_dist(Path(cls._dist_tmp.name))
 
@@ -369,7 +400,7 @@ class TestBrowserE2E(unittest.TestCase):
                     res = self._run_cdp(
                         "jobs_flow",
                         {
-                            "browserPath": self._browser_path,
+                            "browserCandidates": self._browser_candidates,
                             "url": server.url,
                             "projectId": proj_id,
                             "legacyJobId": legacy_id,
@@ -416,7 +447,7 @@ class TestBrowserE2E(unittest.TestCase):
                     res = self._run_cdp(
                         "create_approve_export_flow",
                         {
-                            "browserPath": self._browser_path,
+                            "browserCandidates": self._browser_candidates,
                             "url": server.url,
                             "projectId": "proj_e2e_godot",
                             "projectName": "Godot E2E Hero",

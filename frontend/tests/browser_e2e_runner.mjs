@@ -2,6 +2,7 @@
 // Usage: node browser_e2e_runner.mjs <scenario> <json-config>
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -16,53 +17,178 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function startBrowser(browserPath, userDataDir) {
-  const args = [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-dev-shm-usage",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ];
-  const proc = spawn(browserPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-  const wsEndpoint = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Timed out waiting for DevTools endpoint")), 20000);
-    let buf = "";
-    const onData = (chunk) => {
-      buf += chunk.toString("utf8");
-      const m = buf.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\s]+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolve(m[1]);
-      }
-    };
-    proc.stderr.on("data", onData);
-    proc.stdout.on("data", onData);
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Browser exited early with code ${code}: ${buf}`));
-    });
-    proc.once("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+function getFreeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
     });
   });
-  const baseUrl = wsEndpoint.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "");
-  let pageTarget = null;
-  for (let i = 0; i < 40; i++) {
-    const list = await fetch(`${baseUrl}/json/list`).then((r) => r.json());
-    pageTarget = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-    if (pageTarget) break;
-    await sleep(100);
+}
+
+function readActivePortFile(userDataDir) {
+  const filePath = path.join(userDataDir, "DevToolsActivePort");
+  if (!fs.existsSync(filePath)) {
+    return { exists: false, content: null, port: null };
   }
-  if (!pageTarget) {
+  try {
+    const content = fs.readFileSync(filePath, "utf8").trim();
+    const firstLine = content.split(/\r?\n/)[0]?.trim() || "";
+    const parsed = Number.parseInt(firstLine, 10);
+    return {
+      exists: true,
+      content,
+      port: Number.isInteger(parsed) && parsed > 0 ? parsed : null,
+    };
+  } catch (err) {
+    return { exists: true, content: `read_error:${String(err)}`, port: null };
+  }
+}
+
+async function fetchPageTarget(port) {
+  try {
+    const verResp = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!verResp.ok) return null;
+    const listResp = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!listResp.ok) return null;
+    const list = await listResp.json();
+    return list.find((t) => t.type === "page" && t.webSocketDebuggerUrl) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function tryStartBrowserCandidate(binaryPath, userDataDir) {
+  const debugPort = await getFreeLoopbackPort();
+  const args = [
+    "--headless=new",
+    `--remote-debugging-port=${debugPort}`,
+    "--remote-debugging-address=127.0.0.1",
+    `--user-data-dir=${userDataDir}`,
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-component-update",
+    "--disable-features=EdgeStartupBoost,msEdgeSidebarV2",
+    "--metrics-recording-only",
+    "--mute-audio",
+    "--window-size=1440,900",
+    "about:blank",
+  ];
+
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  let exitInfo = null;
+  let stderrPort = null;
+
+  const proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+  proc.stdout.on("data", (chunk) => {
+    stdoutBuf = (stdoutBuf + chunk.toString("utf8")).slice(-2000);
+  });
+  proc.stderr.on("data", (chunk) => {
+    stderrBuf = (stderrBuf + chunk.toString("utf8")).slice(-2000);
+    const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+    if (m) {
+      stderrPort = Number.parseInt(m[1], 10);
+    }
+  });
+  const exitPromise = new Promise((resolve) => {
+    proc.once("exit", (code, signal) => {
+      exitInfo = { exitCode: code, signal: signal || null };
+      resolve(exitInfo);
+    });
+    proc.once("error", (err) => {
+      exitInfo = { exitCode: null, signal: null, spawnError: String(err) };
+      resolve(exitInfo);
+    });
+  });
+
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (exitInfo) {
+      const activePort = readActivePortFile(userDataDir);
+      return {
+        ok: false,
+        diagnostic: {
+          binaryPath,
+          args,
+          debugPort,
+          exitCode: exitInfo.exitCode,
+          signal: exitInfo.signal,
+          devToolsActivePortExists: activePort.exists,
+          devToolsActivePortContent: activePort.content,
+          stdoutTail: stdoutBuf.trim(),
+          stderrTail: stderrBuf.trim(),
+          error: exitInfo.spawnError || `Browser exited before CDP became ready (code=${exitInfo.exitCode}, signal=${exitInfo.signal})`,
+        },
+      };
+    }
+
+    const activePort = readActivePortFile(userDataDir);
+    const candidatePorts = [...new Set([debugPort, stderrPort, activePort.port].filter(Boolean))];
+    for (const p of candidatePorts) {
+      const pageTarget = await fetchPageTarget(p);
+      if (pageTarget) {
+        return {
+          ok: true,
+          proc,
+          wsUrl: pageTarget.webSocketDebuggerUrl,
+          selectedBinary: binaryPath,
+          selectedPort: p,
+        };
+      }
+    }
+    await Promise.race([exitPromise, sleep(100)]);
+  }
+
+  try {
     proc.kill();
-    throw new Error("Could not find CDP page target");
+  } catch {}
+  const activePort = readActivePortFile(userDataDir);
+  return {
+    ok: false,
+    diagnostic: {
+      binaryPath,
+      args,
+      debugPort,
+      exitCode: exitInfo?.exitCode ?? null,
+      signal: exitInfo?.signal ?? null,
+      devToolsActivePortExists: activePort.exists,
+      devToolsActivePortContent: activePort.content,
+      stdoutTail: stdoutBuf.trim(),
+      stderrTail: stderrBuf.trim(),
+      error: "Timed out waiting for CDP endpoint (/json/version, DevToolsActivePort, stderr)",
+    },
+  };
+}
+
+async function startBrowser(candidates) {
+  const diagnostics = [];
+  for (const binaryPath of candidates) {
+    const attemptDir = fs.mkdtempSync(path.join(os.tmpdir(), "assetloom-cdp-"));
+    const attempt = await tryStartBrowserCandidate(binaryPath, attemptDir);
+    if (attempt.ok) {
+      return { ...attempt, userDataDir: attemptDir };
+    }
+    diagnostics.push(attempt.diagnostic);
+    try {
+      fs.rmSync(attemptDir, { recursive: true, force: true });
+    } catch {}
   }
-  return { proc, wsUrl: pageTarget.webSocketDebuggerUrl };
+  throw new Error(`All browser CDP startup candidates failed:\n${JSON.stringify(diagnostics, null, 2)}`);
 }
 
 class CdpClient {
@@ -359,11 +485,13 @@ async function runCreateApproveExportFlow(cdp) {
   };
 }
 
-const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "assetloom-cdp-"));
+const candidates = Array.isArray(cfg.browserCandidates) && cfg.browserCandidates.length > 0
+  ? cfg.browserCandidates
+  : [cfg.browserPath].filter(Boolean);
 let browser = null;
 let cdp = null;
 try {
-  browser = await startBrowser(cfg.browserPath, userDataDir);
+  browser = await startBrowser(candidates);
   cdp = new CdpClient(browser.wsUrl);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
@@ -378,6 +506,7 @@ try {
   } else {
     throw new Error(`Unknown scenario: ${scenario}`);
   }
+  result.browserBinary = browser.selectedBinary;
   console.log("E2E_RESULT:" + JSON.stringify(result));
 } finally {
   if (cdp) await cdp.close();
@@ -386,7 +515,9 @@ try {
       browser.proc.kill();
     } catch {}
   }
-  try {
-    fs.rmSync(userDataDir, { recursive: true, force: true });
-  } catch {}
+  if (browser?.userDataDir) {
+    try {
+      fs.rmSync(browser.userDataDir, { recursive: true, force: true });
+    } catch {}
+  }
 }
