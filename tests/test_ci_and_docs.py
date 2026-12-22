@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -66,6 +67,20 @@ class TestCIAndLicenseDocs(unittest.TestCase):
             "ComfyUI",
         ):
             self.assertIn(marker, doc)
+
+    def test_readme_doc_links_resolve_and_neutral_defaults_and_lock_documented(self) -> None:
+        readme = README_PATH.read_text(encoding="utf-8")
+        doc_links = re.findall(r"\((docs/[^)#]+\.md)\)", readme)
+        self.assertGreaterEqual(len(doc_links), 3)
+        for rel in doc_links:
+            target = REPO_ROOT / rel
+            self.assertTrue(target.is_file(), f"Broken doc link in README.md: {rel}")
+
+        self.assertIn("mặc định tạo dự án trung tính", readme)
+        self.assertIn("opt-in", readme)
+        self.assertIn("khóa phiên bản xác định", readme)
+        third_party = THIRD_PARTY_PATH.read_text(encoding="utf-8")
+        self.assertIn("khóa phiên bản xác định", third_party)
 
 
 if __name__ == "__main__":

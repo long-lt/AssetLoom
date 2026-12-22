@@ -24,7 +24,7 @@
   - **VFX Overlay Generator**: tạo lớp hiệu ứng kỹ năng tách rời sprite (`wave`, `drum`, `ink`, `slash`, `burst`) + `timing.json`.
   - **UI 9-Slice Slicer**: chỉ xuất từ asset `approved`, hỗ trợ 4 lề độc lập (`L/R/T/B`), tạo ảnh preview kéo giãn và xuất cấu hình `StyleBoxTexture` (Godot 4) + `unity_sprite_border` (Unity).
 - **Frontend Studio (`frontend/`)**:
-  - **React 19 + TypeScript + Vite + Tailwind CSS + Konva**, hỗ trợ vẽ mask cọ tự do (Undo/Redo, Zoom, Touch) / hình chữ nhật, **So sánh phiên bản (Slider / Song song)**, **Hàng đợi duyệt (Review Queue)**, cấu hình đầy đủ Production Profile, chọn model theo PC, SSE realtime, Character Bible, CPU Auto-QA, Recolor/Cutout và xuất Multi-Frame Atlas / VFX / 9-Slice.
+  - **React 19 + TypeScript + Vite + Tailwind CSS + Konva**, hỗ trợ vẽ mask cọ tự do (Undo/Redo, Zoom, Touch) / hình chữ nhật, **So sánh phiên bản (Slider / Song song)**, **Hàng đợi duyệt (Review Queue)**, **mặc định tạo dự án trung tính (`my_game_project`, `cel_shading`, `256px`, `12 FPS`) kèm nút chọn mẫu Sử Việt (opt-in)**, cấu hình đầy đủ Production Profile, chọn model theo PC, SSE realtime, Character Bible, CPU Auto-QA, Recolor/Cutout và xuất Multi-Frame Atlas / VFX / 9-Slice.
 
 ---
 
@@ -61,7 +61,7 @@ AssetLoom/
 **Chạy thủ công (macOS / Linux / Windows):**
 
 ```bash
-# Cài dependency backend vào môi trường ảo (một lần)
+# Cài dependency backend CPU-safe đã khóa phiên bản xác định (Windows/macOS/Linux) vào môi trường ảo (một lần)
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\pip.exe install -r requirements.txt
 # macOS / Linux:      .venv/bin/pip install -r requirements.txt

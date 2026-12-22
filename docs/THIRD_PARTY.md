@@ -15,6 +15,8 @@
 
 ### 3.1. Backend Python (`requirements.txt`)
 
+`requirements.txt` khóa phiên bản xác định (`==`) cho toàn bộ ngăn xếp lõi CPU đa nền tảng (Windows / macOS / Linux, Python 3.12+), bao gồm cả các phụ thuộc trực tiếp bên dưới và các phụ thuộc gián tiếp cần thiết để đảm bảo môi trường cài đặt lặp lại nhất quán. Ngăn xếp GPU tùy chọn được tách riêng ở mục 3.3.
+
 | Thư viện | License | Nguồn chính thức |
 | :--- | :--- | :--- |
 | `fastapi` | MIT | https://github.com/fastapi/fastapi |
